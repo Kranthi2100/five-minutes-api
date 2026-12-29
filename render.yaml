@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: five-minutes
+    runtime: node
+    plan: free
+    region: singapore
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev && npm run check && git clone --depth 1 "$WEB_REPO" web && npm --prefix web ci --include=dev && npm --prefix web run build && rm -rf public && mv web/dist public && rm -rf web && npm prune --omit=dev
+    startCommand: node src/migrate.ts && node src/index.ts
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: '26'
+      - key: HOST
+        value: 0.0.0.0
+      - key: WEB_DIR
+        value: public
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
+      - key: DATABASE_CA_FILE
+        value: supabase-ca.crt
+      - key: SETUP_CODE
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: WEB_REPO
+        value: https://github.com/Kranthi2100/five-minutes-web.git

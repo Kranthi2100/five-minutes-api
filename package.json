@@ -1,0 +1,27 @@
+{
+  "name": "five-minutes-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node --watch src/dev.ts",
+    "start": "node --env-file-if-exists=.env src/index.ts",
+    "migrate": "node --env-file-if-exists=.env src/migrate.ts",
+    "connect": "node --env-file=.env src/connect.ts",
+    "web": "npm --prefix ../five-minutes-web run build && rm -rf public && cp -R ../five-minutes-web/dist public",
+    "check": "tsc --noEmit",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "typescript": "7.1.2"
+  }
+}

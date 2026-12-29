@@ -1,0 +1,8 @@
+*
+!package.json
+!package-lock.json
+!.npmrc
+!src
+!migrations
+!public
+!supabase-ca.crt

@@ -1,0 +1,77 @@
+# five-minutes-api
+
+Backend for Five Minutes, a daily learning magazine that Claude writes for you. Node and Postgres, with one runtime dependency (`pg`).
+
+## Run it locally
+
+Needs Node 24 or newer. No database account needed: Postgres runs inside the process and saves to `.data/`.
+
+    npm ci
+    npm run dev
+
+Then start `five-minutes-web`. `npm test` runs the tests, `npm run check` checks types.
+
+## Use a hosted database
+
+    cp .env.example .env     # then put your connection string in .env, leaving the password as [YOUR-PASSWORD]
+    npm run connect          # asks for the password, tests it, creates the tables, then saves it to .env
+    npm start
+
+On Supabase, use the session pooler string (port 5432), download the certificate from Database settings, set `DATABASE_CA_FILE` to it, and leave the Data API off. A hosted database starts empty: it does not copy `.data/`.
+
+Any standard Postgres works. To move to Amazon RDS, copy the data with `pg_dump` and `pg_restore`, change `DATABASE_URL`, and set `DATABASE_CA_FILE` to Amazon's certificate bundle.
+
+## Put it online for free, for testing
+
+`render.yaml` runs the app and API together on Render's free plan in Singapore, with the database on Supabase's free plan. In Render choose New > Blueprint, pick this repository, and fill in `DATABASE_URL` (the Supabase session pooler string with its password). If you forked the app, change `WEB_REPO` in `render.yaml`. Render creates `SETUP_CODE`: copy it from the service's Environment page to create your account.
+
+Then open Supabase > Database settings, turn on Enforce SSL, and under Network Restrictions allow only the outgoing ranges on Render's Connect > Outbound tab. Other Render customers share those ranges, so this narrows access but the password still matters.
+
+The free service sleeps after 15 minutes without visitors and takes about a minute to wake. Supabase pauses free projects after a week without activity and keeps no backups.
+
+## Put it online
+
+`npm run web` builds `five-minutes-web` into `public/`, and the server then serves the app and the API from one https address. `Dockerfile` runs on any container host. `fly.toml` is set up for Fly.io in Singapore:
+
+    npm run connect                             # saves the Supabase password and creates the tables
+    npm run web
+    fly apps create <name>                      # put the same name in fly.toml, twice
+    fly ips allocate-egress -a <name> -r sin    # a fixed outgoing address, only for this app
+    grep '^DATABASE_URL=' .env | fly secrets import -a <name>
+    fly secrets set SETUP_CODE=<long random code> -a <name>
+    fly deploy --ha=false                       # one machine, because rate limits are kept in memory
+
+Once it works, open Supabase > Database settings, allow only that outgoing address under Network Restrictions (IPv4 and IPv6), and turn on Enforce SSL. The database then refuses everyone else, even with the right password. Look at the data by signing in to the Supabase dashboard. From then on `npm run connect` is refused from your own computer unless you allow its address for a while.
+
+Online, the first account can only be created with `SETUP_CODE`. After that, sign-ups are closed.
+
+## What it stores
+
+A library has magazines, each with its own look, length, categories and schedule. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked Claude for.
+
+## How Claude connects
+
+The app creates a token. Claude sends it as `Authorization: Bearer fm_...` to these routes, the only ones a token can open:
+
+| Route | What it does |
+| --- | --- |
+| `GET /v1/agent/brief` | What is due today, each magazine's settings, requests, days with no plan, feedback, lessons already covered, and the formats to send |
+| `POST /v1/agent/issues` | Adds one issue. A day can have several, and past dates work |
+| `POST /v1/agent/plan` | Suggests lessons for a day the reader has not planned or skipped |
+| `POST /v1/agent/requests/:id/done` | Answers a request |
+
+An existing issue is never overwritten, and sending the same content for the same date twice keeps one copy. Issues stay drafts until the reader publishes them when a magazine has review switched on. Claude decides when to run: the delivery time is passed to it, not enforced here.
+
+## Security
+
+- Passwords are hashed with scrypt. Session ids and tokens are random, and only their SHA-256 hashes are stored.
+- Tokens expire, can be revoked, and cannot read or change the account.
+- Session cookies are HttpOnly and SameSite=Strict, and Secure on https. Changes must come from `APP_ORIGIN`.
+- Every query is limited to the signed-in user, and tests cover access between users.
+- Lessons are plain text, never HTML.
+- Only the first account can be created unless `SIGNUPS=open`, and online it also needs `SETUP_CODE`.
+- Rate limits use the address the host reports in `CLIENT_IP_HEADER`, never one a visitor can invent.
+- Database certificates are always verified, except on Fly's private network, where traffic is already encrypted.
+- Packages are pinned, cannot run install scripts, and must be a week old before they are installed.
+
+Rate limits are kept in memory, so run one copy of the server or move them to a shared store. There is no password reset yet.

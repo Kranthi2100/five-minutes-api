@@ -1,0 +1,29 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { embedded } from '../src/db.ts';
+import { library } from '../src/store.ts';
+
+const file = (n: string) => readFileSync(new URL(`../migrations/${n}`, import.meta.url), 'utf8');
+
+test('an existing library keeps its topics, issues and progress', async () => {
+  const db = await embedded();
+  await db.exec('CREATE TABLE schema_migrations (name text PRIMARY KEY)');
+  for (const n of ['001_init.sql', '002_lock_tables.sql', '003_many_issues_a_day.sql']) await db.exec(file(n));
+  const topics = [{ name: 'Paused', goal: '', active: false }, { name: 'Agents', goal: 'Build', active: true }, { name: 'SQL', goal: '', active: true }];
+  const user = async (name: string, lessonsPerIssue?: number, t = topics) => {
+    const id = (await db.query("INSERT INTO users (username, password_hash) VALUES ($1, 'x') RETURNING id", [name])).rows[0]!.id;
+    if (lessonsPerIssue) await db.query('INSERT INTO preferences (user_id, data) VALUES ($1, $2::jsonb)', [id, JSON.stringify({ topics: t, lessonsPerIssue, level: 'advanced', length: 'deep', notes: 'N', timezone: 'Asia/Kolkata' })]);
+    return id as string;
+  };
+  const one = await user('one', 1), three = await user('three', 3), none = await user('none'), empty = await user('empty', 2, []);
+  const issue = (await db.query("INSERT INTO issues (user_id, date, number, inks, art, content_hash) VALUES ($1, '2026-12-29', 7, 1, 1, 'h') RETURNING id", [one])).rows[0]!.id;
+  await db.query("INSERT INTO lessons (issue_id, position, topic, title, minutes, body, question, answer, read_at) VALUES ($1, 0, 'Agents', 'Loops', 2, 'B', 'Q', 'A', now())", [issue]);
+  await db.exec(file('004_magazines.sql'));
+  const counts = async (id: string) => (await library(db, id)).magazines[0]!.settings.categories.map(c => c.count);
+  assert.deepEqual(await counts(one), [0, 1, 0]); assert.deepEqual(await counts(three), [0, 2, 1]); assert.deepEqual(await counts(none), []); assert.deepEqual(await counts(empty), []);
+  const l = await library(db, one), m = l.magazines[0]!;
+  assert.deepEqual([l.timezone, m.name, m.settings.level, m.settings.length, m.settings.notes, m.settings.template], ['Asia/Kolkata', 'Five Minutes', 'advanced', 'long', 'N', 'poster']);
+  assert.deepEqual([l.issues[0]!.number, l.issues[0]!.magazine, l.issues[0]!.lessons[0].read], [7, m.id, true]);
+  await db.close();
+});
