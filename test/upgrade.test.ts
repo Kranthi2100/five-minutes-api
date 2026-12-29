@@ -20,6 +20,11 @@ test('an existing library keeps its topics, issues and progress', async () => {
   const issue = (await db.query("INSERT INTO issues (user_id, date, number, inks, art, content_hash) VALUES ($1, '2026-12-29', 7, 1, 1, 'h') RETURNING id", [one])).rows[0]!.id;
   await db.query("INSERT INTO lessons (issue_id, position, topic, title, minutes, body, question, answer, read_at) VALUES ($1, 0, 'Agents', 'Loops', 2, 'B', 'Q', 'A', now())", [issue]);
   await db.exec(file('004_magazines.sql'));
+  await db.query(`UPDATE magazines SET settings = settings || '{"turn": "curl"}' WHERE user_id = $1`, [one]);
+  await db.query(`UPDATE magazines SET settings = settings || '{"turn": "fade"}' WHERE user_id = $1`, [three]);
+  await db.exec(file('005_slide_and_saved.sql'));
+  const turn = async (id: string) => (await library(db, id)).magazines[0]!.settings.turn;
+  assert.deepEqual([await turn(one), await turn(three), await turn(none)], ['slide', 'fade', 'slide']);
   const counts = async (id: string) => (await library(db, id)).magazines[0]!.settings.categories.map(c => c.count);
   assert.deepEqual(await counts(one), [0, 1, 0]); assert.deepEqual(await counts(three), [0, 2, 1]); assert.deepEqual(await counts(none), []); assert.deepEqual(await counts(empty), []);
   const l = await library(db, one), m = l.magazines[0]!;

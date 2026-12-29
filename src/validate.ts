@@ -51,7 +51,7 @@ export type Settings = {
 };
 export const defaults: Settings = {
   template: 'poster', inks: 0, artStyle: 'risograph', font: 'grotesk', cover: 'full', coverLines: true, largeNumber: true,
-  length: 'short', split: true, turn: 'curl', textSize: 18,
+  length: 'short', split: true, turn: 'slide', textSize: 18,
   categories: [], voice: 'tutor', layout: 'tutorial', quotes: true, code: true, takeaways: true, check: true, level: 'beginner', notes: '',
   days: [0, 1, 2, 3, 4, 5, 6], time: '07:30', recap: true, review: false, language: 'English',
 };
@@ -90,6 +90,7 @@ export function look(v: unknown): Look {
     ...(o.textSize !== undefined && { textSize: int(o.textSize, 'textSize', 14, 24) }),
   };
 }
+export const saved = (v: unknown) => flag(object(v, 'body', ['saved']).saved, 'saved');
 export function feedback(v: unknown) {
   const o = object(v, 'feedback', ['feel', 'text']);
   return { feel: oneOf(o.feel, 'feel', ['easy', 'right', 'hard']), text: text(o.text, 'text', 1000, 0) };

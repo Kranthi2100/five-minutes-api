@@ -87,12 +87,12 @@ export async function saveMagazine(db: Db, userId: string, id: string, m: Omit<M
 /* Issues */
 const one = (r: { rows: Row[] }) => { if (!r.rows[0]) throw notFound(); return r.rows[0]; };
 const lockUser = (q: Queryable, userId: string) => q.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
-const HEAD = 'i.id, i.magazine_id AS magazine, i.date::text AS date, i.number, i.title AS name, i.length, i.draft, i.look, i.feel, i.feedback, i.inks, i.art';
+const HEAD = 'i.id, i.magazine_id AS magazine, i.date::text AS date, i.number, i.title AS name, i.length, i.draft, i.look, i.feel, i.feedback, i.saved, i.inks, i.art';
 const LINE = 'l.position, l.kind, l.topic, l.title, l.minutes, l.read_at IS NOT NULL AS read';
 const shape = (rows: Row[]) => {
   const out: Row[] = [];
-  for (const { id, magazine, date, number, name, length, draft, look, feel, feedback, inks, art, position, ...lesson } of rows) {
-    if (out.at(-1)?.id !== id) out.push({ id, magazine, date, number, title: name, length, draft, look, feel, feedback, inks, art, lessons: [] });
+  for (const { id, magazine, date, number, name, length, draft, look, feel, feedback, saved, inks, art, position, ...lesson } of rows) {
+    if (out.at(-1)?.id !== id) out.push({ id, magazine, date, number, title: name, length, draft, look, feel, feedback, saved, inks, art, lessons: [] });
     out.at(-1)!.lessons.push(lesson);
   }
   return out;
@@ -112,6 +112,7 @@ export async function markRead(db: Db, userId: string, id: string, position: num
 export const deleteIssue = async (db: Db, userId: string, id: string) => { one(await db.query('DELETE FROM issues WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id])); };
 export const publishDraft = async (db: Db, userId: string, id: string) => { one(await db.query('UPDATE issues SET draft = false WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id])); };
 export const saveLook = async (db: Db, userId: string, id: string, look: Look) => { one(await db.query('UPDATE issues SET look = $3::jsonb WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id, JSON.stringify(look)])); };
+export const saveIssue = async (db: Db, userId: string, id: string, saved: boolean) => { one(await db.query('UPDATE issues SET saved = $3 WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id, saved])); };
 export const saveFeedback = async (db: Db, userId: string, id: string, f: { feel: string; text: string }) => { one(await db.query('UPDATE issues SET feel = $3, feedback = $4 WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id, f.feel, f.text])); };
 
 /** Always adds, never overwrites. Sending the same content for the same date again returns the first copy. */
@@ -203,7 +204,7 @@ export async function brief(db: Db, userId: string) {
   const emptyDays = paused ? [] : [1, 2, 3, 4, 5, 6, 7].flatMap(n => { const date = dayIn(timezone, n); return active.filter(m => m.settings.categories.some(c => c.count) && m.settings.days.includes(weekday(date)) && !plans.some(p => p.magazine === m.id && p.date === date)).map(m => ({ magazine: m.id, name: m.name, date })); }).slice(0, 5);
   return {
     today, goal, due, nothingDue: due.length === 0, alreadyPublishedToday: due.length === 0,
-    ...(active.some(m => !m.settings.categories.some(c => c.count)) && { needsSetup: 'Some magazines have no categories yet. Tell the owner to add them under Magazines, Customise, Content.' }),
+    ...(active.some(m => !m.settings.categories.some(c => c.count)) && { needsSetup: 'Some magazines have no categories yet. Tell the owner to add them under Studio, Topics.' }),
     requests: requests.filter(r => !r.done).map(({ id, text }) => ({ id, text })),
     emptyDays, magazines: magazines.map(({ id, name, active }) => ({ id, name, active })),
     recentFeedback: issues.filter(i => i.feel).slice(0, 5).map(i => ({ titles: i.lessons.map((l: Row) => l.title), felt: { easy: 'too easy', right: 'just right', hard: 'too hard' }[i.feel as string], comment: i.feedback })),
@@ -213,9 +214,10 @@ export async function brief(db: Db, userId: string) {
       body: { magazine: 'from due', plan: 'from due, if present', date: today, title: 'optional issue name', length: 'from due', lessons: [{ kind: 'lesson', topic: 'the category', title: 'up to 90 characters', minutes: 2, body: 'plain text, blank line between paragraphs', quote: 'optional, one short line', code: 'optional', takeaways: ['optional, up to 6 short lines'], question: 'optional quick check', answer: 'its answer', sections: [{ heading: 'long issues only', body: 'the next page', quote: 'optional' }] }] },
       byLength: {
         bites: 'Each lesson is one tiny card of under 40 words. Set kind to fact, question, code, quote or word and mix them. question needs question and answer; code needs code; quote needs quote, with the speaker as title.',
-        short: 'Each lesson is about 150 words.',
-        long: 'Each lesson is a full read. Put the opening in body and every further page in sections, about 120 words each, 3 to 7 sections.',
+        short: 'Each lesson is 100 to 150 words, in paragraphs of up to 60 words.',
+        long: 'Each lesson is a full read. Put the opening in body and every further page in sections, 60 to 120 words each, 3 to 7 sections, in paragraphs of up to 60 words.',
       },
+      fit: 'Readers see one phone screen at a time and never scroll. The first sentence of body stands alone under the title, so make it a complete thought of 30 to 160 characters. Keep quote under 90 characters, takeaways to 3 of under 60 characters, question under 120, answer under 250 and code to 12 short lines.',
       rules: ['Send one request for each entry in due, with exactly the lessons it lists.', 'If nothingDue is true, publish nothing unless the owner asks.', 'Plain text only; Markdown and HTML are shown literally.', 'Do not repeat a subject in alreadyCovered.', 'Adjust difficulty using recentFeedback.'],
     },
     planAhead: { method: 'POST', path: '/v1/agent/plan', body: { magazine: 'from emptyDays', date: 'from emptyDays', lessons: [{ title: 'lesson title', category: 'one of its categories' }] }, rule: 'After publishing, suggest lessons for each entry in emptyDays. Send one request each.' },

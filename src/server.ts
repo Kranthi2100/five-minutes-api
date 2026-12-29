@@ -5,7 +5,7 @@ import { limiter } from './limits.ts';
 import { sameSecret } from './secrets.ts';
 import { site } from './site.ts';
 import * as store from './store.ts';
-import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, profile, text } from './validate.ts';
+import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, profile, saved, text } from './validate.ts';
 
 const MAX_BODY = 256 * 1024;
 
@@ -108,6 +108,7 @@ export function createApp(db: Db, cfg: Config) {
   web('DELETE', '/v1/issues/:id', async (c, u) => { await store.deleteIssue(db, u.id, uuid(c.params[0]!)); return done; });
   web('POST', '/v1/issues/:id/publish', async (c, u) => { await store.publishDraft(db, u.id, uuid(c.params[0]!)); return done; });
   web('PUT', '/v1/issues/:id/look', async (c, u) => { await store.saveLook(db, u.id, uuid(c.params[0]!), look(await c.body())); return done; });
+  web('PUT', '/v1/issues/:id/saved', async (c, u) => { await store.saveIssue(db, u.id, uuid(c.params[0]!), saved(await c.body())); return done; });
   web('PUT', '/v1/issues/:id/feedback', async (c, u) => { await store.saveFeedback(db, u.id, uuid(c.params[0]!), feedback(await c.body())); return done; });
   web('POST', '/v1/issues/:id/lessons/:n/read', async (c, u) => { await store.markRead(db, u.id, uuid(c.params[0]!), int(Number(c.params[1]), 'lesson', 0, 11)); return done; });
 

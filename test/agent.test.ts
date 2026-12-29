@@ -36,6 +36,9 @@ test('Claude reads the brief, publishes what is due, and the owner reads it', as
   assert.equal((await s.call('POST', `/v1/issues/${i.id}/lessons/0/read`, { cookie: ann })).status, 204);
   assert.equal((await s.call('PUT', `/v1/issues/${i.id}/look`, { cookie: ann, body: { template: 'night', turn: 'fade' } })).status, 204);
   assert.equal((await s.call('PUT', `/v1/issues/${i.id}/feedback`, { cookie: ann, body: { feel: 'hard', text: 'Slower' } })).status, 204);
+  assert.equal((await s.call('PUT', `/v1/issues/${i.id}/saved`, { cookie: ann, body: { saved: true } })).status, 204);
+  assert.equal((await s.call('PUT', `/v1/issues/${i.id}/saved`, { cookie: ann, body: { saved: 'yes' } })).status, 422);
+  assert.equal((await lib()).issues[1].saved, true); assert.equal((await lib()).issues[0].saved, false);
   const now = (await lib()).issues[1]; assert.deepEqual([now.lessons[0].read, now.look, now.feel], [true, { template: 'night', turn: 'fade' }, 'hard']);
   assert.deepEqual((await brief()).recentFeedback[0], { titles: ['Tool calling', 'Second'], felt: 'too hard', comment: 'Slower' });
 });
@@ -99,7 +102,7 @@ test('one user can never reach another user\'s data', async () => {
   const mine = await lib(), i = mine.issues[0].id, theirs = await lib(bob), t = (await s.mint(bob)).token;
   assert.deepEqual([theirs.issues, theirs.plans, theirs.requests, theirs.magazines.length], [[], [], [], 1]);
   const m = { name: 'x', active: true, settings: settings() }, plan = { magazine: mag, date: today, lessons: [{ title: 'x', category: 'x' }] };
-  for (const [method, path, body] of [['GET', `/v1/issues/${i}`], ['DELETE', `/v1/issues/${i}`], ['POST', `/v1/issues/${i}/publish`], ['POST', `/v1/issues/${i}/lessons/0/read`], ['PUT', `/v1/issues/${i}/look`, {}], ['PUT', `/v1/issues/${i}/feedback`, { feel: 'easy', text: '' }],
+  for (const [method, path, body] of [['GET', `/v1/issues/${i}`], ['DELETE', `/v1/issues/${i}`], ['POST', `/v1/issues/${i}/publish`], ['POST', `/v1/issues/${i}/lessons/0/read`], ['PUT', `/v1/issues/${i}/look`, {}], ['PUT', `/v1/issues/${i}/saved`, { saved: true }], ['PUT', `/v1/issues/${i}/feedback`, { feel: 'easy', text: '' }],
     ['PUT', `/v1/magazines/${mag}`, m], ['POST', '/v1/plan', plan], ['PUT', `/v1/plan/${mine.plans[0].id}`, { ...plan, magazine: theirs.magazines[0].id }], ['DELETE', `/v1/requests/${mine.requests[0].id}`], ['DELETE', `/v1/tokens/${id}`]] as const)
     assert.equal((await s.call(method, path, { cookie: bob, body })).status, 404, `${method} ${path}`);
   assert.equal((await push({ magazine: mag, date: today, lessons: [lesson()] }, t)).status, 404);
