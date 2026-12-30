@@ -6,6 +6,7 @@ import type { Db } from './db.ts';
 import { limiter } from './limits.ts';
 import { sameSecret } from './secrets.ts';
 import { site } from './site.ts';
+import { addStarter } from './starter.ts';
 import * as store from './store.ts';
 import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, profile, saved, text, usual } from './validate.ts';
 
@@ -117,6 +118,7 @@ export function createApp(db: Db, cfg: Config) {
   web('DELETE', '/v1/chat', async (_, u) => { await store.clearChat(db, u.id); return done; });
   web('PUT', '/v1/profile', async (c, u) => { await store.saveProfile(db, u.id, profile(await c.body())); return done; });
   web('PUT', '/v1/usual', async (c, u) => { const b = usual(await c.body()); await store.saveUsual(db, u.id, b.usual, b.everywhere); return done; });
+  web('POST', '/v1/starter', async (_, u) => { limit(`starter:${u.id}`, 20, 3600); return { body: await addStarter(db, u.id) }; });
   web('POST', '/v1/magazines', async (c, u) => ({ status: 201, body: await store.addMagazine(db, u.id, magazine(await c.body())) }));
   web('PUT', '/v1/magazines/:id', async (c, u) => { await store.saveMagazine(db, u.id, uuid(c.params[0]!), magazine(await c.body())); return done; });
 

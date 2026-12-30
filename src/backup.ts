@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Db, Row } from './db.ts';
 import { sha256 } from './secrets.ts';
+import { readyHashes } from './starter.ts';
 import { dayIn, getProfile, getUsual, listMagazines, listPlans, lockUser, MAX_ACTIVE, storeUsual } from './store.ts';
 import { date, HttpError, id, int, issue, list, look, magazine, object, oneOf, ownOnly, plan, profile, text, usual, type Lesson } from './validate.ts';
 
@@ -36,13 +37,14 @@ function read(v: unknown) {
 
 const same = (date: string, number: number, titles: string[]) => JSON.stringify([date, number, titles]);
 
-/** Adds what is missing. It never changes or removes an issue that is already there, so it is safe to run twice. */
+/** Adds what is missing. It never changes or removes an issue the reader got, so it is safe to run twice. In a new library, the backup takes the place of the issues that came with the app. */
 export async function importLibrary(db: Db, userId: string, body: unknown) {
   const b = read(body);
   return db.tx(async q => {
     await lockUser(q, userId);
-    const heads = (await q.query("SELECT magazine_id AS magazine, date::text AS date, number, content_hash AS hash, (SELECT jsonb_agg(l.title ORDER BY l.position) FROM lessons l WHERE l.issue_id = i.id) AS titles FROM issues i WHERE user_id = $1", [userId])).rows;
-    const fresh = !heads.length, old = await listMagazines(q, userId), shared = fresh ? b.usual : await getUsual(q, userId);
+    const all = (await q.query("SELECT magazine_id AS magazine, date::text AS date, number, content_hash AS hash, (SELECT jsonb_agg(l.title ORDER BY l.position) FROM lessons l WHERE l.issue_id = i.id) AS titles FROM issues i WHERE user_id = $1", [userId])).rows;
+    const fresh = all.every(h => readyHashes.includes(h.hash)), swap = fresh && b.issues.length > 0, heads = swap ? [] : all, old = await listMagazines(q, userId), shared = fresh ? b.usual : await getUsual(q, userId);
+    if (swap) await q.query('DELETE FROM issues WHERE user_id = $1 AND content_hash = ANY($2::text[])', [userId, readyHashes]);
     if (fresh) {
       await storeUsual(q, userId, shared);
       await q.query('INSERT INTO preferences (user_id, data) VALUES ($1, $2::jsonb) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated_at = now()', [userId, JSON.stringify(b.profile)]);
@@ -54,7 +56,7 @@ export async function importLibrary(db: Db, userId: string, body: unknown) {
       const hit = free.find(x => x.id === m.key) ?? free.find(x => m.catalog && x.catalog === m.catalog) ?? free.find(x => !x.catalog && !m.catalog && x.name === m.name), own = JSON.stringify(ownOnly(m.settings, shared));
       if (hit) {
         home.set(m.key, hit.id);
-        // A magazine with no issues yet is a starting one, so it takes the settings from the backup.
+        // A magazine with no issues of its own yet is a starting one, so it takes the settings from the backup.
         if (fresh) await q.query('UPDATE magazines SET settings = $2::jsonb WHERE id = $1', [hit.id, own]);
         continue;
       }

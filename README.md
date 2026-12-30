@@ -59,6 +59,10 @@ Set `ANTHROPIC_API_KEY` and the server writes issues and answers the chat itself
 - The owner sees how much each person has used and the total, never what they asked.
 - Topics, goal, notes, feedback, chat messages and lesson titles are sent to Anthropic. Passwords and the key never reach the browser or the model.
 
+## Starter magazines
+
+`POST /v1/starter` adds three magazines, each with a first issue that needs no AI: Five Minutes (how the app works), Science Shorts and Good Habits. The app calls it once after sign-up. Calling it again adds only what is missing. The words are in `src/starter.ts`.
+
 ## How an AI connects
 
 Any assistant that can make web requests works. The app creates a token, and the AI sends it as `Authorization: Bearer fm_...` to these routes, the only ones a token can open:
