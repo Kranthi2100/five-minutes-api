@@ -12,6 +12,8 @@ export function site(dir: string) {
     const full = join(dir, f), type = TYPES[extname(f)];
     if (type && statSync(full).isFile()) files.set(`/${relative(dir, full).split(sep).join('/')}`, { type, body: readFileSync(full) });
   }
+  // A page like landing.html also answers at /landing, so the address can be short.
+  for (const [path, f] of [...files]) if (path.endsWith('.html') && path !== '/index.html') files.set(path.slice(0, -5), f);
   if (dir && !files.has('/index.html')) throw new Error(`WEB_DIR has no index.html: ${dir}`);
   return (method: string | undefined, path: string, res: ServerResponse): boolean => {
     const f = method === 'GET' || method === 'HEAD' ? files.get(path === '/' ? '/index.html' : path) : undefined;

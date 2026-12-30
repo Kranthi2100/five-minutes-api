@@ -35,7 +35,7 @@ test('limits follow the visitor address the host reports, not one a visitor can 
 test('serves only the built app, never other files', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fm-')), dir = join(root, 'web');
   mkdirSync(join(dir, 'assets'), { recursive: true });
-  writeFileSync(join(dir, 'index.html'), '"home"'); writeFileSync(join(dir, 'assets', 'a.js'), '"js"'); writeFileSync(join(dir, 'assets', 'p.jpg'), '"pic"'); writeFileSync(join(dir, '.env'), '"no"'); writeFileSync(join(root, 'secret.js'), '"no"');
+  writeFileSync(join(dir, 'index.html'), '"home"'); writeFileSync(join(dir, 'assets', 'a.js'), '"js"'); writeFileSync(join(dir, 'assets', 'p.jpg'), '"pic"'); writeFileSync(join(dir, '.env'), '"no"'); writeFileSync(join(root, 'secret.js'), '"no"'); writeFileSync(join(dir, 'landing.html'), '"hello"');
   const s = await start({ WEB_DIR: dir });
   const home = await s.call('GET', '/');
   assert.equal(home.body, 'home');
@@ -43,6 +43,8 @@ test('serves only the built app, never other files', async () => {
   assert.equal((await s.call('GET', '/assets/a.js')).status, 200);
   assert.equal((await s.call('GET', '/assets/p.jpg')).headers.get('content-type'), 'image/jpeg');
   for (const p of ['/.env', '/%2e%2e/secret.js', '/assets/..%2f..%2fsecret.js', '/assets']) assert.equal((await s.call('GET', p)).status, 404, p);
+  for (const p of ['/landing', '/landing.html']) { const r = await s.call('GET', p); assert.deepEqual([r.status, r.body], [200, 'hello'], p); }
+  assert.equal((await s.call('GET', '/index')).status, 404, 'the app itself keeps one address');
   await s.stop(); rmSync(root, { recursive: true });
 });
 
