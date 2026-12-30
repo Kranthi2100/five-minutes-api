@@ -61,7 +61,7 @@ Set `ANTHROPIC_API_KEY` and the server writes issues and answers the chat itself
 
 ## Starter magazines
 
-`POST /v1/starter` adds three magazines, each with a first issue that needs no AI: Five Minutes (how the app works), Science Shorts and Good Habits. The app calls it once after sign-up. Calling it again adds only what is missing. The words are in `src/starter.ts`.
+`POST /v1/starter` adds three magazines with ready issues that need no AI: Five Minutes (how the app works), Science Shorts and Good Habits. The app calls it once after sign-up. Calling it again adds only what is missing. Some other magazines in the list also come with ready issues when someone subscribes. The words are in `src/starter.ts`.
 
 ## How an AI connects
 

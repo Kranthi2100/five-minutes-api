@@ -41,7 +41,7 @@ test('a backup brings a library back, and running it twice adds nothing', async 
   let l = await lib(boss);
   const settings = { ...l.magazines[0].settings, template: 'night', voice: 'eli5', notes: 'Mine' };
   await s.call('PUT', `/v1/magazines/${l.magazines[0].id}`, { cookie: boss, body: { name: 'Five Minutes', active: true, settings } });
-  await s.call('POST', '/v1/magazines', { cookie: boss, body: { name: 'Word a Day', catalog: 'word-a-day', settings: { ...defaults, length: 'bites' } } });
+  await s.call('POST', '/v1/magazines', { cookie: boss, body: { name: 'Word a Day', catalog: 'deep-end', settings: { ...defaults, length: 'bites' } } });
   l = await lib(boss);
   const push = (body: object) => s.call('POST', '/v1/agent/issues', { token, body: { date: l.today, ...body } });
   await push({ lessons: [lesson({ code: 'a < b', takeaways: ['One'], sections: [{ heading: 'H', body: 'B' }] }), lesson({ title: 'Two' })] });

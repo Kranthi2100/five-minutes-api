@@ -36,7 +36,7 @@ test('usual settings reach every magazine except the ones with their own', async
 });
 
 test('subscribing twice gives one magazine, and coming back keeps its settings and issues', async () => {
-  const cookie = await s.join('bob'), { token } = await s.mint(cookie), body = { name: 'Word a Day', catalog: 'word-a-day', settings: { ...defaults, length: 'bites' } };
+  const cookie = await s.join('bob'), { token } = await s.mint(cookie), body = { name: 'Word a Day', catalog: 'deep-end', settings: { ...defaults, length: 'bites' } };
   const both = await Promise.all([1, 2].map(() => s.call('POST', '/v1/magazines', { cookie, body })));
   assert.equal(both[0]!.body.id, both[1]!.body.id);
   let l = await lib(cookie);
