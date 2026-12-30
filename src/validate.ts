@@ -42,7 +42,8 @@ export const LAYOUTS = ['tutorial', 'deep dive', 'flashcard', 'quiz', 'lab', 'ca
 const KINDS = ['lesson', 'fact', 'question', 'code', 'quote', 'word'] as const;
 export const MAX_LESSONS = 12;
 
-export type Category = { name: string; goal: string; count: number };
+/** A topic. Without its own days or time it follows the magazine's. */
+export type Category = { name: string; goal: string; count: number; days?: number[]; time?: string };
 export type Settings = {
   template: typeof TEMPLATES[number]; inks: number; artStyle: string; font: string; cover: string; coverLines: boolean; largeNumber: boolean;
   length: typeof LENGTHS[number]; split: boolean; turn: typeof TURNS[number]; textSize: number;
@@ -76,15 +77,24 @@ export function usual(v: unknown) {
   return { usual: usualOf(settings({ ...defaults, ...Object.fromEntries(SHARED.map(k => [k, u[k]])) })), everywhere: list(o.everywhere ?? [], 'everywhere', 0, groupNames.length).map(g => oneOf(g, 'everywhere', groupNames)) };
 }
 
+const clock = (v: unknown, name: string) => { const t = text(v, name, 5); return /^([01]\d|2[0-3]):[0-5]\d$/.test(t) ? t : bad(`${name} must be written HH:MM`); };
+const weekdays = (v: unknown, name: string) => [...new Set(list(v, name, 0, 7).map(d => int(d, 'day', 0, 6)))].sort();
+
 export function settings(v: unknown): Settings {
   const o = object(v, 'settings', Object.keys(defaults));
-  const time = text(o.time, 'time', 5);
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) bad('time must be written HH:MM');
+  const time = clock(o.time, 'time'), days = weekdays(o.days, 'days');
   const categories = list(o.categories, 'categories', 0, 12).map((c, i) => {
-    const n = `categories[${i}]`, x = object(c, n, ['name', 'goal', 'count']);
-    return { name: text(x.name, `${n}.name`, 60), goal: text(x.goal, `${n}.goal`, 300, 0), count: int(x.count, `${n}.count`, 0, 6) };
+    const n = `categories[${i}]`, x = object(c, n, ['name', 'goal', 'count', 'days', 'time']);
+    return { name: text(x.name, `${n}.name`, 60), goal: text(x.goal, `${n}.goal`, 300, 0), count: int(x.count, `${n}.count`, 0, 6),
+      ...(x.days !== undefined && { days: weekdays(x.days, `${n}.days`) }), ...(x.time !== undefined && { time: clock(x.time, `${n}.time`) }) };
   });
-  if (categories.reduce((n, c) => n + c.count, 0) > MAX_LESSONS) bad(`An issue can have up to ${MAX_LESSONS} lessons`);
+  if (new Set(categories.map(c => c.name.toLowerCase())).size < categories.length) bad('Two topics have the same name');
+  // Topics that arrive together make one issue.
+  for (const d of [0, 1, 2, 3, 4, 5, 6]) {
+    const sizes = new Map<string, number>();
+    for (const c of categories) if ((c.days ?? days).includes(d)) sizes.set(c.time ?? time, (sizes.get(c.time ?? time) ?? 0) + c.count);
+    if (Math.max(0, ...sizes.values()) > MAX_LESSONS) bad(`Topics that arrive together can have up to ${MAX_LESSONS} lessons. Give one of them another time.`);
+  }
   return {
     template: oneOf(o.template, 'template', TEMPLATES), inks: int(o.inks, 'inks', 0, 5),
     artStyle: oneOf(o.artStyle, 'artStyle', ['risograph', 'woodblock', 'line', 'halftone']), font: oneOf(o.font, 'font', ['grotesk', 'serif', 'mono']),
@@ -93,7 +103,7 @@ export function settings(v: unknown): Settings {
     categories, voice: oneOf(o.voice, 'voice', VOICES), layout: oneOf(o.layout, 'layout', LAYOUTS),
     quotes: flag(o.quotes, 'quotes'), code: flag(o.code, 'code'), takeaways: flag(o.takeaways, 'takeaways'), check: flag(o.check, 'check'),
     level: oneOf(o.level, 'level', ['beginner', 'intermediate', 'advanced']), notes: text(o.notes, 'notes', 1000, 0),
-    days: [...new Set(list(o.days, 'days', 0, 7).map(d => int(d, 'day', 0, 6)))].sort(), time, recap: flag(o.recap, 'recap'), review: flag(o.review, 'review'),
+    days, time, recap: flag(o.recap, 'recap'), review: flag(o.review, 'review'),
     language: oneOf(o.language, 'language', ['English', 'Spanish', 'French', 'German']),
   };
 }
@@ -148,13 +158,13 @@ export type Lesson = {
   kind: typeof KINDS[number]; topic: string; title: string; minutes: number; body: string; quote: string; code: string; question: string; answer: string;
   takeaways: string[]; sections: { heading: string; body: string; quote: string }[];
 };
-export type IssueInput = { date: string; magazine?: string; plan?: string; title: string; length?: typeof LENGTHS[number]; number?: number; inks?: number; art?: number; lessons: Lesson[] };
+export type IssueInput = { date: string; magazine?: string; plan?: string; slot?: string; title: string; length?: typeof LENGTHS[number]; number?: number; inks?: number; art?: number; lessons: Lesson[] };
 
 export function issue(v: unknown): IssueInput {
-  const o = object(v, 'issue', ['date', 'magazine', 'plan', 'title', 'length', 'number', 'inks', 'art', 'lessons']);
+  const o = object(v, 'issue', ['date', 'magazine', 'plan', 'slot', 'title', 'length', 'number', 'inks', 'art', 'lessons']);
   return {
     date: date(text(o.date, 'date', 10)), title: text(o.title, 'title', 90, 0),
-    ...(o.magazine !== undefined && { magazine: id(o.magazine, 'magazine') }), ...(o.plan !== undefined && { plan: id(o.plan, 'plan') }),
+    ...(o.magazine !== undefined && { magazine: id(o.magazine, 'magazine') }), ...(o.plan !== undefined && { plan: id(o.plan, 'plan') }), ...(o.slot !== undefined && { slot: clock(o.slot, 'slot') }),
     ...(o.length !== undefined && { length: oneOf(o.length, 'length', LENGTHS) }),
     ...(o.number !== undefined && { number: int(o.number, 'number', 1, 1_000_000) }),
     ...(o.inks !== undefined && { inks: int(o.inks, 'inks', 0, 5) }), ...(o.art !== undefined && { art: int(o.art, 'art', 0, 5) }),

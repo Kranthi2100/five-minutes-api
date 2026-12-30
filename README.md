@@ -43,7 +43,7 @@ The free service sleeps after 15 minutes without visitors and takes about a minu
 
 Once it works, open Supabase > Database settings, allow only that outgoing address under Network Restrictions (IPv4 and IPv6), and turn on Enforce SSL. The database then refuses everyone else, even with the right password. Look at the data by signing in to the Supabase dashboard. From then on `npm run connect` is refused from your own computer unless you allow its address for a while.
 
-Online, the first account can only be created with `SETUP_CODE`. After that, sign-ups are closed.
+Online, the first account can only be created with `SETUP_CODE`, and it becomes the owner. After that, people join only with an invite link the owner makes under Account, People. Everyone gets a separate library.
 
 ## What it stores
 
@@ -60,7 +60,11 @@ The app creates a token. Claude sends it as `Authorization: Bearer fm_...` to th
 | `POST /v1/agent/plan` | Suggests lessons for a day the reader has not planned or skipped |
 | `POST /v1/agent/requests/:id/done` | Answers a request |
 
-An existing issue is never overwritten, and sending the same content for the same date twice keeps one copy. Issues stay drafts until the reader publishes them when a magazine has review switched on. Claude decides when to run: the delivery time is passed to it, not enforced here.
+An existing issue is never overwritten, and sending the same content for the same date twice keeps one copy. Issues stay drafts until the reader publishes them when a magazine has review switched on. Each topic can have its own days and time. Topics that arrive together make one issue. Claude can write the whole day in one run: an issue sent with a `slot` stays hidden until that time.
+
+## Backups
+
+Each person can download their library under Account and bring it back on any server. Restoring only adds what is missing. The file holds no password or token.
 
 ## Security
 
@@ -69,7 +73,8 @@ An existing issue is never overwritten, and sending the same content for the sam
 - Session cookies are HttpOnly and SameSite=Strict, and Secure on https. Changes must come from `APP_ORIGIN`.
 - Every query is limited to the signed-in user, and tests cover access between users.
 - Lessons are plain text, never HTML.
-- Only the first account can be created unless `SIGNUPS=open`, and online it also needs `SETUP_CODE`.
+- Only the first account can be created unless `SIGNUPS=open`, and online it also needs `SETUP_CODE`. Invites work once, expire after 7 days, and only their hash is stored.
+- Limit the database to your host's addresses and require TLS there. On Supabase both are under Database, Settings.
 - Rate limits use the address the host reports in `CLIENT_IP_HEADER`, never one a visitor can invent.
 - Database certificates are always verified, except on Fly's private network, where traffic is already encrypted.
 - Packages are pinned, cannot run install scripts, and must be a week old before they are installed.

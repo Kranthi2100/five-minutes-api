@@ -1,6 +1,6 @@
 import type { Db, Queryable, Row } from './db.ts';
 import { checkPassword, hashPassword, secret, sha256 } from './secrets.ts';
-import { defaults, GROUPS, HttpError, MAX_LESSONS, ownOnly, usualOf, type Group, type IssueInput, type Look, type PlanData, type Profile, type Settings, type Usual } from './validate.ts';
+import { defaults, GROUPS, HttpError, MAX_LESSONS, ownOnly, usualOf, type Group, type Category, type IssueInput, type Look, type PlanData, type Profile, type Settings, type Usual } from './validate.ts';
 
 // Every function that touches someone's data takes their user id and filters by it.
 export const SESSION_DAYS = 30;
@@ -11,12 +11,19 @@ export const dayIn = (timeZone: string, plusDays = 0) =>
   new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now() + plusDays * 86_400_000);
 
 /* Accounts and sessions */
-export async function signUp(db: Db, username: string, password: string, mode: 'first' | 'open') {
+/** While sign-ups are closed, an unused invite from the owner still opens one account. */
+const openInvite = 'code_hash = $1 AND used_at IS NULL AND expires_at > now()';
+export const inviteWorks = async (db: Db, code: string) => (await db.query(`SELECT 1 FROM invites WHERE ${openInvite}`, [sha256(code)])).rows.length > 0;
+export async function signUp(db: Db, username: string, password: string, mode: 'first' | 'open', invite = '') {
   const hash = await hashPassword(password);
   return db.tx(async q => {
     await q.query('LOCK TABLE users IN EXCLUSIVE MODE');
-    if (mode === 'first' && (await q.query('SELECT 1 FROM users LIMIT 1')).rows.length) throw new HttpError(403, 'signups_closed', 'This library already has an owner. Sign in instead.');
-    const { rows } = await q.query('INSERT INTO users (username, password_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING id', [username, hash]);
+    const people = (await q.query('SELECT count(*)::int AS n FROM users')).rows[0]!.n as number;
+    if (mode === 'first' && people) {
+      if (people >= MAX_PEOPLE) throw new HttpError(403, 'full', 'This server has no room for more people');
+      if (!(await q.query(`UPDATE invites SET used_at = now() WHERE ${openInvite} RETURNING id`, [sha256(invite)])).rows.length) throw new HttpError(403, 'signups_closed', 'You need an invite that has not been used or expired');
+    }
+    const { rows } = await q.query('INSERT INTO users (username, password_hash, owner) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id', [username, hash, !people]);
     if (!rows[0]) throw new HttpError(409, 'taken', 'That username is taken');
     await q.query("INSERT INTO magazines (user_id, name) VALUES ($1, 'Five Minutes')", [rows[0].id]);
     return rows[0].id as string;
@@ -35,10 +42,30 @@ export async function startSession(db: Db, userId: string) {
 }
 export const endSession = (db: Db, id: string) => db.query('DELETE FROM sessions WHERE id_hash = $1', [sha256(id)]);
 export async function sessionUser(db: Db, id: string) {
-  const { rows } = await db.query('SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1 AND s.expires_at > now()', [sha256(id)]);
-  return rows[0] as { id: string; username: string } | undefined;
+  const { rows } = await db.query('SELECT u.id, u.username, u.owner FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1 AND s.expires_at > now()', [sha256(id)]);
+  return rows[0] as { id: string; username: string; owner: boolean } | undefined;
 }
 export const hasOwner = async (db: Db) => (await db.query('SELECT 1 FROM users LIMIT 1')).rows.length > 0;
+
+/* People. Only the owner reaches these. */
+const MAX_PEOPLE = 20, INVITE_DAYS = 7;
+export async function listPeople(db: Db, ownerId: string) {
+  const [people, invites] = await Promise.all([
+    db.query('SELECT id, username, created_at AS "joinedAt" FROM users WHERE id <> $1 ORDER BY created_at', [ownerId]),
+    db.query('SELECT id, hint, expires_at AS "expiresAt" FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY created_at DESC')]);
+  return { people: people.rows, invites: invites.rows };
+}
+export const createInvite = (db: Db, ownerId: string) => db.tx(async q => {
+  await lockUser(q, ownerId);
+  await q.query('DELETE FROM invites WHERE expires_at < now() OR used_at IS NOT NULL');
+  const n = (await q.query('SELECT (SELECT count(*) FROM users)::int AS people, (SELECT count(*) FROM invites)::int AS open')).rows[0]!;
+  if (n.people + n.open >= MAX_PEOPLE) throw new HttpError(409, 'full', `This server has room for ${MAX_PEOPLE} people, counting open invites`);
+  const code = secret('inv_');
+  return { code, ...(await q.query('INSERT INTO invites (user_id, hint, code_hash, expires_at) VALUES ($1, $2, $3, now() + make_interval(days => $4)) RETURNING id, expires_at AS "expiresAt"', [ownerId, code.slice(-4), sha256(code), INVITE_DAYS])).rows[0]! };
+});
+export const cancelInvite = async (db: Db, id: string) => { one(await db.query('DELETE FROM invites WHERE id = $1 AND used_at IS NULL RETURNING id', [id])); };
+/** Removes a person with their whole library. The owner cannot be removed. */
+export const removePerson = async (db: Db, id: string) => { one(await db.query('DELETE FROM users WHERE id = $1 AND NOT owner RETURNING id', [id])); };
 
 /* Tokens for Claude */
 export async function createToken(db: Db, userId: string, name: string, days: number) {
@@ -72,15 +99,26 @@ export async function getProfile(db: Queryable, userId: string): Promise<Profile
 export const saveProfile = (db: Db, userId: string, p: Profile) =>
   db.query('INSERT INTO preferences (user_id, data) VALUES ($1, $2::jsonb) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated_at = now()', [userId, JSON.stringify(p)]);
 
+const weekday = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay(), low = (s: string) => s.toLowerCase();
+/** The topics of a magazine that are due on a date, each at its own time. */
+const topicsOn = (m: Magazine, date: string) => m.settings.categories.filter(c => c.count > 0 && (c.days ?? m.settings.days).includes(weekday(date)));
+const timeOf = (m: Magazine, name: string) => m.settings.categories.find(c => low(c.name) === low(name))?.time ?? m.settings.time;
+/** Topics due on a date that no issue of that date has covered yet. */
+const waiting = (m: Magazine, date: string, issues: Row[]) => {
+  const out = new Set(issues.filter(i => i.magazine === m.id && i.date === date).flatMap(i => [...i.covers, ...i.lessons.map((l: Row) => low(l.topic))]));
+  return topicsOn(m, date).filter(c => !out.has(low(c.name)));
+};
+const byTime = <T>(items: T[], time: (x: T) => string) => [...Map.groupBy(items, time)].sort(([a], [b]) => a.localeCompare(b));
+
 type Magazine = { id: string; name: string; active: boolean; catalog: string | null; settings: Settings };
 type Input = Omit<Magazine, 'id'>;
 export const getUsual = async (q: Queryable, userId: string): Promise<Usual> => ({ ...usualOf(defaults), ...(await q.query('SELECT usual FROM users WHERE id = $1', [userId])).rows[0]?.usual });
-const storeUsual = (q: Queryable, userId: string, u: Usual) => q.query('UPDATE users SET usual = $2::jsonb WHERE id = $1', [userId, JSON.stringify(u)]);
+export const storeUsual = (q: Queryable, userId: string, u: Usual) => q.query('UPDATE users SET usual = $2::jsonb WHERE id = $1', [userId, JSON.stringify(u)]);
 export const listMagazines = async (db: Queryable, userId: string) =>
   (await db.query('SELECT m.id, m.name, m.active, m.catalog, m.settings, u.usual FROM magazines m JOIN users u ON u.id = m.user_id WHERE m.user_id = $1 ORDER BY m.created_at, m.id', [userId])).rows
     .map(({ usual, ...m }) => ({ ...m, settings: { ...defaults, ...usual, ...m.settings } }) as Magazine);
 
-const MAX_ACTIVE = 12;
+export const MAX_ACTIVE = 12;
 const room = (all: Magazine[]) => { if (all.filter(m => m.active).length >= MAX_ACTIVE) throw new HttpError(409, 'too_many', `You can have up to ${MAX_ACTIVE} magazines at once. Unsubscribe from one first.`); };
 /** When a magazine's page turn or text size changes, older one-issue choices would hide it, so they go. */
 const forgetLooks = async (q: Queryable, id: string, keys: string[]) => { if (keys.length) await q.query('UPDATE issues SET look = look - $2::text[] WHERE magazine_id = $1', [id, keys]); };
@@ -107,6 +145,9 @@ export const saveMagazine = (db: Db, userId: string, id: string, m: Input) => db
   if (all.length === 1) await storeUsual(q, userId, usual);
   await q.query('UPDATE magazines SET name = $2, active = $3, settings = $4::jsonb WHERE id = $1', [id, m.name, m.active, JSON.stringify(ownOnly(m.settings, usual))]);
   await forgetLooks(q, id, changed(old.settings, m.settings));
+  // Claude's own ideas for coming days were made for the old topics, so they go. What the owner planned stays.
+  const shape = ({ categories, days, time }: Settings) => JSON.stringify([categories, days, time]);
+  if (shape(old.settings) !== shape(m.settings)) await q.query("DELETE FROM plans WHERE magazine_id = $1 AND status = 'planned' AND NOT by_owner", [id]);
 });
 /** Changes the shared settings. Magazines with their own choice keep it, except for the groups named in `everywhere`. */
 export const saveUsual = (db: Db, userId: string, usual: Usual, everywhere: Group[]) => db.tx(async q => {
@@ -121,13 +162,13 @@ export const saveUsual = (db: Db, userId: string, usual: Usual, everywhere: Grou
 
 /* Issues */
 const one = (r: { rows: Row[] }) => { if (!r.rows[0]) throw notFound(); return r.rows[0]; };
-const lockUser = (q: Queryable, userId: string) => q.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
-const HEAD = 'i.id, i.magazine_id AS magazine, i.date::text AS date, i.number, i.title AS name, i.length, i.draft, i.look, i.feel, i.feedback, i.saved, i.inks, i.art';
+export const lockUser = (q: Queryable, userId: string) => q.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
+const HEAD = 'i.id, i.magazine_id AS magazine, i.date::text AS date, i.number, i.title AS name, i.length, i.draft, i.look, i.feel, i.feedback, i.saved, i.inks, i.art, i.covers, i.arrives_at AS arrives';
 const LINE = 'l.position, l.kind, l.topic, l.title, l.minutes, l.read_at IS NOT NULL AS read';
 const shape = (rows: Row[]) => {
   const out: Row[] = [];
-  for (const { id, magazine, date, number, name, length, draft, look, feel, feedback, saved, inks, art, position, ...lesson } of rows) {
-    if (out.at(-1)?.id !== id) out.push({ id, magazine, date, number, title: name, length, draft, look, feel, feedback, saved, inks, art, lessons: [] });
+  for (const { id, magazine, date, number, name, length, draft, look, feel, feedback, saved, inks, art, covers, arrives, position, ...lesson } of rows) {
+    if (out.at(-1)?.id !== id) out.push({ id, magazine, date, number, title: name, length, draft, look, feel, feedback, saved, inks, art, covers, arrives, lessons: [] });
     out.at(-1)!.lessons.push(lesson);
   }
   return out;
@@ -159,17 +200,24 @@ export function pushIssue(db: Db, owner: { id: string; userId: string }, input: 
     if (!mag) throw new HttpError(404, 'no_magazine', 'That magazine does not exist. Use an id from the brief.');
     const old = (await q.query('SELECT number, draft FROM issues WHERE magazine_id = $1 AND date = $2 AND content_hash = $3', [mag.id, date, hash])).rows[0];
     if (old) return { created: false, magazine: mag.name, date, number: old.number as number, draft: old.draft as boolean };
-    const plan = (await q.query(`SELECT id, data FROM plans WHERE user_id = $1 AND magazine_id = $2 AND status = 'planned' AND ${input.plan ? 'id = $3::uuid' : 'date = $3::date'} ORDER BY created_at LIMIT 1`, [u, mag.id, input.plan ?? date])).rows[0];
+    if ((await q.query("SELECT count(*)::int AS n FROM issues WHERE user_id = $1 AND created_at > now() - interval '1 day'", [u])).rows[0]!.n >= 200) throw new HttpError(429, 'too_many', 'That is 200 issues in one day. Send the rest tomorrow.');
+    const plan = (await q.query(`SELECT id, data, date::text AS date FROM plans WHERE user_id = $1 AND magazine_id = $2 AND status = 'planned' AND ${input.plan ? 'id = $3::uuid' : 'date = $3::date'} ORDER BY created_at LIMIT 1`, [u, mag.id, input.plan ?? date])).rows[0];
     const number = input.number ?? (await q.query('SELECT coalesce(max(number), 0) + 1 AS n FROM issues WHERE magazine_id = $1', [mag.id])).rows[0]!.n as number;
     const data = plan?.data as PlanData | undefined;
-    const { rows } = await q.query(`INSERT INTO issues (user_id, magazine_id, date, number, title, length, draft, look, inks, art, content_hash, token_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING id`,
-      [u, mag.id, date, number, input.title, input.length ?? data?.length ?? mag.settings.length, mag.settings.review, JSON.stringify(data?.template ? { template: data.template } : {}), input.inks ?? mag.settings.inks, input.art ?? (number * 5 + parseInt(mag.id.slice(0, 4), 16)) % 6, hash, owner.id]);
+    // A plan can hold topics with different times. Each issue takes its own part, and the plan is done when none is left.
+    const left = input.slot && data ? data.lessons.filter(l => timeOf(mag, l.category) !== input.slot) : [];
+    const covers = (input.slot || plan ? topicsOn(mag, date) : []).filter(c => (plan?.date === date && !left.length) || (c.time ?? mag.settings.time) === input.slot).map(c => low(c.name));
+    const { timezone } = await getProfile(q, u);
+    // One daily run can write everything. Each issue then waits for its own time, unless the owner wants to review it first.
+    const { rows } = await q.query(`INSERT INTO issues (user_id, magazine_id, date, number, title, length, draft, look, inks, art, content_hash, token_id, covers, arrives_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13::text[], CASE WHEN $14::text IS NOT NULL AND NOT $7 THEN ($3::date + $14::time) AT TIME ZONE $15 END) ON CONFLICT DO NOTHING RETURNING id`,
+      [u, mag.id, date, number, input.title, input.length ?? data?.length ?? mag.settings.length, mag.settings.review, JSON.stringify(data?.template ? { template: data.template } : {}), input.inks ?? mag.settings.inks, input.art ?? (number * 5 + parseInt(mag.id.slice(0, 4), 16)) % 6, hash, owner.id, covers, input.slot ?? null, timezone]);
     if (!rows[0]) throw new HttpError(409, 'number_taken', `${mag.name} already has an issue number ${number}. Leave "number" out to get the next one.`);
     for (const [i, l] of input.lessons.entries())
       await q.query('INSERT INTO lessons (issue_id, position, kind, topic, title, minutes, body, quote, code, question, answer, takeaways, sections) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb)',
         [rows[0].id, i, l.kind, l.topic, l.title, l.minutes, l.body, l.quote, l.code, l.question, l.answer, JSON.stringify(l.takeaways), JSON.stringify(l.sections)]);
-    if (plan) await q.query("UPDATE plans SET status = 'done' WHERE id = $1", [plan.id]);
+    if (plan && left.length) await q.query('UPDATE plans SET data = $2::jsonb WHERE id = $1', [plan.id, JSON.stringify({ ...data, lessons: left })]);
+    else if (plan) await q.query("UPDATE plans SET status = 'done' WHERE id = $1", [plan.id]);
     return { created: true, magazine: mag.name, date, number, draft: mag.settings.review };
   });
 }
@@ -208,35 +256,39 @@ export const addRequest = (db: Db, userId: string, text: string) => db.tx(async 
 export const deleteRequest = async (db: Db, userId: string, id: string) => { one(await db.query('DELETE FROM requests WHERE id = $1 AND user_id = $2 RETURNING id', [id, userId])); };
 export const answerRequest = async (db: Db, userId: string, id: string, reply: string) => { one(await db.query('UPDATE requests SET done_at = now(), reply = $3 WHERE id = $1 AND user_id = $2 AND done_at IS NULL RETURNING id', [id, userId, reply])); };
 
-/** One call with everything the app shows outside an open issue. */
+/** One call with everything the app shows outside an open issue. Issues that wait for their time are listed apart. */
 export async function library(db: Db, userId: string) {
-  const [profile, usual, magazines, issues, plans, requests] = await Promise.all([getProfile(db, userId), getUsual(db, userId), listMagazines(db, userId), listIssues(db, userId), listPlans(db, userId), listRequests(db, userId)]);
-  return { ...profile, today: dayIn(profile.timezone), usual, magazines, issues, plans, requests };
+  const all = await everything(db, userId), early = (i: Row) => !!i.arrives && new Date(i.arrives).getTime() > Date.now();
+  return { ...all, issues: all.issues.filter(i => !early(i)), arriving: all.issues.filter(early).map(({ id, magazine, date, title, arrives, covers, lessons }) => ({ id, magazine, date, title: title || lessons[0].title, arrives, covers })) };
+}
+async function everything(db: Db, userId: string) {
+  const [me, profile, usual, magazines, issues, plans, requests] = await Promise.all([db.query('SELECT backed_up_at FROM users WHERE id = $1', [userId]), getProfile(db, userId), getUsual(db, userId), listMagazines(db, userId), listIssues(db, userId), listPlans(db, userId), listRequests(db, userId)]);
+  return { ...profile, today: dayIn(profile.timezone), backedUp: me.rows[0]?.backed_up_at ?? null, usual, magazines, issues, plans, requests };
 }
 
 const VOICE: Record<string, string> = { tutor: 'a concise tutor', eli5: 'explain it like I am five, with everyday comparisons', mentor: 'a senior mentor sharing hard-won advice', storyteller: 'a storyteller', socratic: 'Socratic, leading with questions' };
 
 /** Everything Claude needs to write what is due, in one call. */
 export async function brief(db: Db, userId: string) {
-  const { timezone, goal, today, magazines, issues, plans, requests } = await library(db, userId);
-  const active = magazines.filter(m => m.active), weekday = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay();
+  const { timezone, goal, today, magazines, issues, plans, requests } = await everything(db, userId);
+  const active = magazines.filter(m => m.active);
   const paused = goal?.paused ?? false;
-  const describe = (m: Magazine, plan?: Row) => {
+  const describe = (m: Magazine, slot: string, topics: Category[], plan?: Row, planned: PlanData['lessons'] = []) => {
     const s = m.settings, d = plan?.data as PlanData | undefined, mine = issues.filter(i => i.magazine === m.id), length = d?.length ?? s.length;
     return {
-      magazine: m.id, name: m.name, date: today, ...(plan && { plan: plan.id }), length, language: s.language, level: s.level, notes: s.notes, deliverBy: s.time,
-      lessons: d?.lessons.length
-        ? d.lessons.map(l => ({ title: l.title || 'your choice', category: l.category, voice: VOICE[l.voice ?? s.voice], layout: l.layout ?? s.layout, notes: l.notes }))
-        : s.categories.flatMap(c => Array.from({ length: c.count }, () => ({ title: 'your choice', category: c.name, goal: c.goal, voice: VOICE[s.voice], layout: s.layout }))).slice(0, MAX_LESSONS),
+      magazine: m.id, name: m.name, date: today, ...(plan && { plan: plan.id }), length, language: s.language, level: s.level, notes: s.notes, slot, deliverBy: slot,
+      lessons: planned.length
+        ? planned.map(l => ({ title: l.title || 'your choice', category: l.category, voice: VOICE[l.voice ?? s.voice], layout: l.layout ?? s.layout, notes: l.notes }))
+        : topics.flatMap(c => Array.from({ length: c.count }, () => ({ title: 'your choice', category: c.name, goal: c.goal, voice: VOICE[s.voice], layout: s.layout }))).slice(0, MAX_LESSONS),
       include: { quote: s.quotes, code: s.code, takeaways: s.takeaways, question: s.check },
       ...(!d && s.recap && (mine.length + 1) % 7 === 0 && { recap: `Make this a recap of: ${mine.slice(0, 6).flatMap(i => i.lessons.map((l: Row) => l.title)).join('; ')}` }),
     };
   };
   const due = paused ? [] : [
-    ...plans.filter(p => p.status === 'planned' && p.date <= today).flatMap(p => { const m = active.find(x => x.id === p.magazine); return m ? [describe(m, p)] : []; }),
-    ...active.filter(m => m.settings.days.includes(weekday(today)) && !issues.some(i => i.magazine === m.id && i.date === today) && !plans.some(p => p.magazine === m.id && p.date === today)).map(m => describe(m)),
+    ...plans.filter(p => p.status === 'planned' && p.date <= today).flatMap(p => { const m = active.find(x => x.id === p.magazine); return m ? byTime((p.data as PlanData).lessons, l => timeOf(m, l.category)).map(([slot, lessons]) => describe(m, slot, [], p, lessons)) : []; }),
+    ...active.filter(m => !plans.some(p => p.magazine === m.id && p.date === today)).flatMap(m => byTime(waiting(m, today, issues), c => c.time ?? m.settings.time).map(([slot, topics]) => describe(m, slot, topics))),
   ].filter(d => d.lessons.length);
-  const emptyDays = paused ? [] : [1, 2, 3, 4, 5, 6, 7].flatMap(n => { const date = dayIn(timezone, n); return active.filter(m => m.settings.categories.some(c => c.count) && m.settings.days.includes(weekday(date)) && !plans.some(p => p.magazine === m.id && p.date === date)).map(m => ({ magazine: m.id, name: m.name, date })); }).slice(0, 5);
+  const emptyDays = paused ? [] : [1, 2, 3, 4, 5, 6, 7].flatMap(n => { const date = dayIn(timezone, n); return active.filter(m => topicsOn(m, date).length && !plans.some(p => p.magazine === m.id && p.date === date)).map(m => ({ magazine: m.id, name: m.name, date, topics: topicsOn(m, date).map(c => ({ category: c.name, lessons: c.count, goal: c.goal })) })); }).slice(0, 5);
   return {
     today, goal, due, nothingDue: due.length === 0, alreadyPublishedToday: due.length === 0,
     ...(active.some(m => !m.settings.categories.some(c => c.count)) && { needsSetup: 'Some magazines have no categories yet. Tell the owner to add them under Studio, Topics.' }),
@@ -246,16 +298,16 @@ export async function brief(db: Db, userId: string) {
     alreadyCovered: issues.flatMap(i => i.lessons.map((l: Row) => ({ date: i.date, topic: l.topic, title: l.title }))).slice(0, 600),
     publish: {
       method: 'POST', path: '/v1/agent/issues',
-      body: { magazine: 'from due', plan: 'from due, if present', date: today, title: 'optional issue name', length: 'from due', lessons: [{ kind: 'lesson', topic: 'the category', title: 'up to 90 characters', minutes: 2, body: 'plain text, blank line between paragraphs', quote: 'optional, one short line', code: 'optional', takeaways: ['optional, up to 6 short lines'], question: 'optional quick check', answer: 'its answer', sections: [{ heading: 'long issues only', body: 'the next page', quote: 'optional' }] }] },
+      body: { magazine: 'from due', plan: 'from due, if present', slot: 'from due', date: today, title: 'optional issue name', length: 'from due', lessons: [{ kind: 'lesson', topic: 'the category', title: 'up to 90 characters', minutes: 2, body: 'plain text, blank line between paragraphs', quote: 'optional, one short line', code: 'optional', takeaways: ['optional, up to 6 short lines'], question: 'optional quick check', answer: 'its answer', sections: [{ heading: 'long issues only', body: 'the next page', quote: 'optional' }] }] },
       byLength: {
         bites: 'Each lesson is one tiny card of under 40 words. Set kind to fact, question, code, quote or word and mix them. question needs question and answer; code needs code; quote needs quote, with the speaker as title.',
         short: 'Each lesson is 100 to 150 words, in paragraphs of up to 60 words.',
         long: 'Each lesson is a full read. Put the opening in body and every further page in sections, 60 to 120 words each, 3 to 7 sections, in paragraphs of up to 60 words.',
       },
       fit: 'Readers see one phone screen at a time and never scroll. The first sentence of body stands alone under the title, so make it a complete thought of 30 to 160 characters. Keep quote under 90 characters, takeaways to 3 of under 60 characters, question under 120, answer under 250 and code to 12 short lines.',
-      rules: ['Send one request for each entry in due, with exactly the lessons it lists.', 'If nothingDue is true, publish nothing unless the owner asks.', 'Plain text only; Markdown and HTML are shown literally.', 'Do not repeat a subject in alreadyCovered.', 'Adjust difficulty using recentFeedback.'],
+      rules: ['Send one request for each entry in due, with exactly the lessons it lists, even if its time is later today. The app holds each issue until then.', 'When the owner asks for an issue now, leave slot out.', 'If nothingDue is true, publish nothing unless the owner asks.', 'Plain text only; Markdown and HTML are shown literally.', 'Do not repeat a subject in alreadyCovered.', 'Adjust difficulty using recentFeedback.'],
     },
-    planAhead: { method: 'POST', path: '/v1/agent/plan', body: { magazine: 'from emptyDays', date: 'from emptyDays', lessons: [{ title: 'lesson title', category: 'one of its categories' }] }, rule: 'After publishing, suggest lessons for each entry in emptyDays. Send one request each.' },
+    planAhead: { method: 'POST', path: '/v1/agent/plan', body: { magazine: 'from emptyDays', date: 'from emptyDays', lessons: [{ title: 'lesson title', category: 'one of its categories' }] }, rule: 'After publishing, suggest lessons for each entry in emptyDays, using its topics and their lesson counts. Send one request each.' },
     answer: { method: 'POST', path: '/v1/agent/requests/ID/done', body: { reply: 'one line on what you did' }, rule: 'Act on each entry in requests using only these endpoints, then close it. If you cannot do it, say so in the reply.' },
   };
 }

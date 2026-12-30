@@ -28,7 +28,9 @@ test('an existing library keeps its topics, issues and progress', async () => {
   const raw = async () => (await db.query("SELECT id, user_id, settings FROM magazines ORDER BY id")).rows;
   await db.query(`INSERT INTO magazines (user_id, name, settings, created_at) VALUES ($1, 'Second', '{"template": "journal", "font": "serif", "voice": "eli5"}', now() + interval '1 day'), ($1, 'Third', '{}', now() + interval '2 days')`, [one]);
   const was = new Map((await raw()).map(m => [m.id, { ...defaults, ...m.settings }]));
-  await db.exec(file('006_usual_settings.sql'));
+  await db.exec(file('006_usual_settings.sql')); await db.exec(file('007_invites_and_backups.sql')); await db.exec(file('008_topic_schedules.sql'));
+  assert.deepEqual((await library(db, one)).issues[0]!.covers, ['agents'], 'an old issue counts for every topic it was made for');
+  assert.deepEqual((await db.query('SELECT id FROM users WHERE owner')).rows, [{ id: one }], 'the first account becomes the owner');
   for (const u of [one, three, none, empty]) for (const m of (await library(db, u)).magazines) assert.deepEqual(m.settings, was.get(m.id));
   const first = (await library(db, one)).magazines[0]!;
   assert.deepEqual((await library(db, one)).usual, usualOf(first.settings));

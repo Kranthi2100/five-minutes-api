@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { exportLibrary, importLibrary } from './backup.ts';
 import type { Config } from './config.ts';
 import type { Db } from './db.ts';
 import { limiter } from './limits.ts';
@@ -9,11 +10,13 @@ import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, p
 
 const MAX_BODY = 256 * 1024;
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+const MAX_BACKUP = 12 * 1024 * 1024;
+
+async function readJson(req: IncomingMessage, max: number): Promise<unknown> {
   if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new HttpError(415, 'json_only', 'Send application/json');
   const parts: Buffer[] = [];
   let size = 0;
-  for await (const c of req) { size += c.length; if (size > MAX_BODY) throw new HttpError(413, 'too_large', 'Request is larger than 256 KB'); parts.push(c); }
+  for await (const c of req) { size += c.length; if (size > max) throw new HttpError(413, 'too_large', `Request is larger than ${max >> 10} KB`); parts.push(c); }
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts))); } catch { throw new HttpError(400, 'bad_json', 'Body is not valid JSON'); }
 }
 const uuid = (s: string) => { if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s)) throw new HttpError(404, 'not_found', 'Not found'); return s; };
@@ -21,9 +24,9 @@ const uuid = (s: string) => { if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 /** One home or phone gets a whole IPv6 block, so limits count the block rather than each address. */
 const network = (ip: string) => { const a = ip.replace(/^::ffff:/i, ''); return a.includes(':') ? a.split('::')[0]!.split(':').slice(0, 4).join(':') : a; };
 
-type Ctx = { req: IncomingMessage; res: ServerResponse; params: string[]; ip: string; body: () => Promise<unknown> };
+type Ctx = { req: IncomingMessage; res: ServerResponse; params: string[]; ip: string; body: (max?: number) => Promise<unknown> };
 type Reply = { status?: number; body?: unknown };
-type User = { id: string; username: string };
+type User = { id: string; username: string; owner: boolean };
 
 export function createApp(db: Db, cfg: Config) {
   const limit = limiter(), serveFile = site(cfg.webDir), needsCode = cfg.signups === 'first' && !!cfg.setupCode;
@@ -46,6 +49,7 @@ export function createApp(db: Db, cfg: Config) {
     limit(`user:${user.id}`, 300, 60);
     return fn(c, user);
   });
+  const boss = (method: string, path: string, fn: (c: Ctx, u: User) => Promise<Reply>) => web(method, path, async (c, u) => { if (!u.owner) throw new HttpError(403, 'owner_only', 'Only the owner can do this'); return fn(c, u); });
   /** Claude's token opens the agent routes and nothing else. */
   const agent = (method: string, path: string, fn: (c: Ctx, t: { id: string; userId: string }) => Promise<Reply>) => add(method, path, async c => {
     limit(`agent-ip:${c.ip}`, 240, 60);
@@ -75,8 +79,9 @@ export function createApp(db: Db, cfg: Config) {
   add('POST', '/v1/account', async c => {
     sameOrigin(c.req); limit(`signup:${c.ip}`, 10, 3600);
     const { username, password, code } = await credentials(c, 12);
-    if (needsCode && !sameSecret(code, cfg.setupCode)) throw new HttpError(403, 'wrong_code', 'That setup code is not right');
-    await begin(c, await store.signUp(db, username, password, cfg.signups));
+    if (cfg.signups === 'first' && await store.hasOwner(db)) { if (!await store.inviteWorks(db, code)) throw new HttpError(403, 'signups_closed', 'You need an invite that has not been used or expired'); }
+    else if (needsCode && !sameSecret(code, cfg.setupCode)) throw new HttpError(403, 'wrong_code', 'That setup code is not right');
+    await begin(c, await store.signUp(db, username, password, cfg.signups, code));
     return { status: 201, body: { username } };
   });
   add('POST', '/v1/session', async c => {
@@ -87,7 +92,14 @@ export function createApp(db: Db, cfg: Config) {
     return { body: { username } };
   });
   web('DELETE', '/v1/session', async c => { await store.endSession(db, sessionId(c.req)!); setCookie(c.res, '', 0); return { status: 204 }; });
-  web('GET', '/v1/me', async (_, u) => ({ body: { username: u.username } }));
+  web('GET', '/v1/me', async (_, u) => ({ body: { username: u.username, owner: u.owner } }));
+
+  boss('GET', '/v1/people', async (_, u) => ({ body: await store.listPeople(db, u.id) }));
+  boss('DELETE', '/v1/people/:id', async c => { await store.removePerson(db, uuid(c.params[0]!)); return { status: 204 }; });
+  boss('POST', '/v1/invites', async (_, u) => { limit(`invite:${u.id}`, 20, 3600); return { status: 201, body: await store.createInvite(db, u.id) }; });
+  boss('DELETE', '/v1/invites/:id', async c => { await store.cancelInvite(db, uuid(c.params[0]!)); return { status: 204 }; });
+  web('POST', '/v1/backup', async (_, u) => { limit(`backup:${u.id}`, 20, 3600); return { body: await exportLibrary(db, u.id) }; });
+  web('POST', '/v1/restore', async (c, u) => { limit(`restore:${u.id}`, 10, 3600); return { body: await importLibrary(db, u.id, await c.body(MAX_BACKUP)) }; });
 
   const done = { status: 204 };
   web('GET', '/v1/library', async (_, u) => ({ body: await store.library(db, u.id) }));
@@ -154,7 +166,7 @@ export function createApp(db: Db, cfg: Config) {
       const ip = network((cfg.ipHeader && String(req.headers[cfg.ipHeader] ?? '').trim().slice(0, 64)) || req.socket.remoteAddress || 'unknown');
       const here = routes.filter(r => r[1].test(path)), route = here.find(r => r[0] === req.method);
       if (!route) throw here.length ? new HttpError(405, 'wrong_method', 'Method not allowed') : new HttpError(404, 'not_found', 'Not found');
-      send(await route[2]({ req, res, ip, params: route[1].exec(path)!.slice(1), body: () => readJson(req) }));
+      send(await route[2]({ req, res, ip, params: route[1].exec(path)!.slice(1), body: (max = MAX_BODY) => readJson(req, max) }));
     } catch (e) {
       if (!req.complete) res.setHeader('Connection', 'close');
       if (e instanceof HttpError) return send({ status: e.status, body: { error: e.code, message: e.message } });
