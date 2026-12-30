@@ -153,7 +153,14 @@ export async function getProfile(db: Queryable, userId: string): Promise<Profile
 export const saveProfile = (db: Db, userId: string, p: Profile) =>
   db.query('INSERT INTO preferences (user_id, data) VALUES ($1, $2::jsonb) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated_at = now()', [userId, JSON.stringify(p)]);
 
+const addDays = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 const weekday = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay(), low = (s: string) => s.toLowerCase();
+/** The next publishing days of a magazine, starting the day after today. Used when the chat plans a series. */
+export const nextDays = (m: { settings: Settings }, today: string, n: number) => {
+  const out: string[] = [];
+  for (let i = 1; i <= 120 && out.length < n; i++) { const d = addDays(today, i); if (m.settings.days.includes(weekday(d))) out.push(d); }
+  return out;
+};
 /** The topics of a magazine that are due on a date, each at its own time. */
 const topicsOn = (m: Magazine, date: string) => m.settings.categories.filter(c => c.count > 0 && (c.days ?? m.settings.days).includes(weekday(date)));
 const timeOf = (m: Magazine, name: string) => m.settings.categories.find(c => low(c.name) === low(name))?.time ?? m.settings.time;

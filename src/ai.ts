@@ -2,7 +2,8 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { Db } from './db.ts';
 import * as store from './store.ts';
 import { byWords, CARE, CHECK, eachText, readVerdict, REPLY, RULES, type Verdict } from './safety.ts';
-import { defaults, HttpError, issue, LAYOUTS, LENGTHS, magazine, plan, VOICES } from './validate.ts';
+import { defaults, HttpError, issue, LAYOUTS, LENGTHS, magazine, MAX_LESSONS, plan, TEMPLATES, VOICES } from './validate.ts';
+import { fillNew } from './starter.ts';
 
 /** The app's own AI. It uses the key of whoever runs the server, so every call is paid for from the reader's credit first. */
 export const MODEL = 'claude-haiku-5-5';
@@ -18,6 +19,9 @@ export function costOf(u: Usage) {
 }
 /** The most a call could cost. No text has more tokens than bytes. */
 export const mostFor = (bytes: number, out = MAX_OUT) => Math.ceil((bytes + 1000) * (bytes > 100_000 ? PRICE.long : PRICE.short).in * 1.25 + out * (bytes > 100_000 ? PRICE.long : PRICE.short).out);
+
+/** The letters that suit each style, as the app pairs them. */
+const FONT: Record<string, string> = { journal: 'serif', manual: 'mono' };
 
 const busyNote = () => new HttpError(503, 'ai_down', 'The AI did not answer. Try again in a minute.');
 
@@ -141,17 +145,34 @@ export function createAi(db: Db, cfg: { aiKey: string; aiUrl: string }) {
     { name: 'write_issue', description: 'Writes an extra issue now and puts it in the reader’s library. Use it when they ask for a lesson or an issue. One lesson unless they ask for more, at most 4.', input_schema: { ...ISSUE, required: ['magazine', 'topic', 'length', 'title', 'lessons'], properties: { magazine: MAG, topic: { ...TEXT, description: 'The topic it belongs to, up to 60 characters' }, length: { type: 'string', enum: [...LENGTHS] }, ...ISSUE.properties } } as unknown as Anthropic.Tool.InputSchema },
     { name: 'plan_day', description: 'Sets the lessons for one coming day of a magazine, in place of what was planned for that day.', input_schema: { type: 'object', additionalProperties: false, required: ['magazine', 'date', 'lessons'], properties: { magazine: MAG, date: { ...TEXT, description: 'YYYY-MM-DD, tomorrow or later' }, lessons: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'category'], properties: { title: TEXT, category: { ...TEXT, description: 'One of its topics, or a new one for that day only' }, notes: TEXT } } } } } },
     { name: 'change_magazine', description: 'Changes how a magazine is written from now on, or adds a regular topic. Send only what the reader asked to change.', input_schema: { type: 'object', additionalProperties: false, required: ['magazine'], properties: { magazine: MAG, voice: { type: 'string', enum: [...VOICES] }, layout: { type: 'string', enum: [...LAYOUTS] }, length: { type: 'string', enum: [...LENGTHS] }, level: { type: 'string', enum: ['beginner', 'intermediate', 'advanced'] }, language: { type: 'string', enum: ['English', 'Spanish', 'French', 'German'] }, add_topic: { type: 'object', additionalProperties: false, required: ['name', 'goal'], properties: { name: TEXT, goal: TEXT } } } } },
+    { name: 'new_magazine', description: 'Makes a new magazine in the reader’s library, with its topics and its schedule. Use it whenever they want to read about something they have no magazine for. Ask first how often and how deep, unless they said.', input_schema: { type: 'object', additionalProperties: false, required: ['name', 'topics'], properties: { name: { ...TEXT, description: 'A short name for the magazine, up to 40 characters' }, topics: { type: 'array', description: '1 to 4 topics it writes about', items: { type: 'object', additionalProperties: false, required: ['name', 'goal'], properties: { name: { ...TEXT, description: 'Up to 60 characters' }, goal: { ...TEXT, description: 'What each lesson on this topic should do' }, count: { type: 'integer', description: 'Lessons in each issue, 1 to 3. Leave out for 1' } } } }, length: { type: 'string', enum: [...LENGTHS] }, style: { type: 'string', enum: [...TEMPLATES] }, voice: { type: 'string', enum: [...VOICES] }, level: { type: 'string', enum: ['beginner', 'intermediate', 'advanced'] }, days: { type: 'array', description: 'Publishing days, 0 is Sunday. Leave out for every day', items: { type: 'integer' } }, time: { ...TEXT, description: 'When it arrives, HH:MM. Leave out to use their usual time' } } } },
+    { name: 'plan_series', description: 'Plans a run of issues over a magazine’s coming publishing days, one entry for each day. Use it when the reader wants a course or a series instead of one lesson. It plans them; each issue is written on its day.', input_schema: { type: 'object', additionalProperties: false, required: ['magazine', 'days'], properties: { magazine: MAG, days: { type: 'array', description: '2 to 14 days, in order, starting with the next publishing day', items: { type: 'object', additionalProperties: false, required: ['lessons'], properties: { lessons: { type: 'array', description: '1 to 4 lessons for that day', items: { type: 'object', additionalProperties: false, required: ['title', 'category'], properties: { title: { ...TEXT, description: 'What this lesson teaches, up to 120 characters' }, category: { ...TEXT, description: 'One of its topics, or a new one for that day only' }, notes: TEXT } } } } } } } } },
     { name: 'ask_reader', description: 'Asks the reader one question with tappable answers, before making something. Use it when their request leaves a real choice open: how many issues, how long, which style, how deep, which topics. Ask one question at a time, never more than three in a row, and never for something they already said.', input_schema: { type: 'object', additionalProperties: false, required: ['question', 'options'], properties: { question: { ...TEXT, description: 'One short question, up to 90 characters' }, options: { type: 'array', description: '2 to 5 short answers to tap', items: SHORT }, free: { type: 'boolean', description: 'True if they could also answer in their own words' } } } },
   ];
 
   /** What the AI did in a chat, so the app can show it with a button. */
-  type Did = { kind: 'issue' | 'plan' | 'magazine'; id: string; label: string } | { kind: 'ask'; id: string; label: string; options: string[]; free: boolean };
+  type Did = { kind: 'issue' | 'plan' | 'magazine' | 'made' | 'series'; id: string; label: string } | { kind: 'ask'; id: string; label: string; options: string[]; free: boolean };
   async function use(userId: string, name: string, input: unknown): Promise<{ say: string; did: Did }> {
     const x = (typeof input === 'object' && input ? input : {}) as Record<string, any>;
     if (name === 'ask_reader') {
       const options = Array.isArray(x.options) ? x.options.filter((o: unknown) => typeof o === 'string' && o.trim()).slice(0, 5).map((o: string) => o.trim().slice(0, 40)) : [];
       if (typeof x.question !== 'string' || !x.question.trim() || options.length < 2) throw new HttpError(422, 'invalid', 'ask_reader needs a question and 2 to 5 options');
       return { say: 'Asked. Stop now and wait for their answer.', did: { kind: 'ask', id: 'ask', label: x.question.trim().slice(0, 90), options, free: x.free !== false } };
+    }
+    if (name === 'new_magazine') {
+      const topics = Array.isArray(x.topics) ? x.topics : [];
+      if (!topics.length) throw new HttpError(422, 'invalid', 'new_magazine needs 1 to 4 topics');
+      const usual = await store.getUsual(db, userId), style = typeof x.style === 'string' ? x.style : '';
+      const settings = {
+        ...defaults, ...usual, ...(style && { template: style, font: FONT[style] ?? 'grotesk' }), ...(x.length && { length: x.length }), ...(x.voice && { voice: x.voice }), ...(x.level && { level: x.level }),
+        ...(Array.isArray(x.days) && x.days.length && { days: x.days }), ...(x.time && { time: x.time }), inks: (await store.listMagazines(db, userId)).length % 6, recap: false,
+        categories: topics.slice(0, 4).map((t: Record<string, unknown>) => ({ name: t.name, goal: t.goal ?? '', count: Math.min(3, Math.max(1, Number(t.count) || 1)) })),
+      };
+      const made = magazine({ name: x.name, active: true, settings });
+      if (made.settings.categories.reduce((n, c) => n + c.count, 0) > MAX_LESSONS) throw new HttpError(422, 'invalid', `an issue can hold up to ${MAX_LESSONS} lessons`);
+      const { id } = await store.addMagazine(db, userId, made);
+      await fillNew(db, userId, id);
+      return { say: 'Made. Its first issue comes on its next publishing day. Tell them its name and when that is.', did: { kind: 'made', id, label: made.name } };
     }
     const all = await store.listMagazines(db, userId), mag = all.find(m => m.id === x.magazine);
     if (!mag) throw new HttpError(422, 'invalid', 'magazine must be one of the listed ids');
@@ -168,6 +189,14 @@ export function createAi(db: Db, cfg: { aiKey: string; aiUrl: string }) {
       if (p.date <= today || p.date > store.dayIn(timezone, 31)) throw new HttpError(422, 'invalid', 'date must be from tomorrow to 31 days ahead');
       return { say: 'Planned.', did: { kind: 'plan', id: await store.replacePlan(db, userId, p), label: `${mag.name}, ${p.date}` } };
     }
+    if (name === 'plan_series') {
+      const days = Array.isArray(x.days) ? x.days.slice(0, 14) : [];
+      if (days.length < 2) throw new HttpError(422, 'invalid', 'plan_series needs 2 to 14 days. For a single day use plan_day.');
+      const dates = store.nextDays(mag, today, days.length);
+      if (dates.length < days.length) throw new HttpError(422, 'invalid', `${mag.name} has only ${dates.length} publishing days coming up. Plan fewer, or add days to its schedule first.`);
+      for (const [i, d] of days.entries()) await store.replacePlan(db, userId, plan({ magazine: mag.id, date: dates[i]!, lessons: (d as Record<string, unknown>).lessons }, true));
+      return { say: `Planned ${days.length} issues, ${dates[0]} to ${dates.at(-1)}.`, did: { kind: 'series', id: mag.id, label: `${mag.name}: ${days.length} issues from ${dates[0]}` } };
+    }
     if (name !== 'change_magazine') throw new HttpError(422, 'invalid', 'There is no such tool');
     const { add_topic } = x, own = Object.fromEntries(['voice', 'layout', 'length', 'level', 'language'].filter(k => x[k] !== undefined).map(k => [k, x[k]])), next = { ...mag.settings, ...own, ...(add_topic && { categories: [...mag.settings.categories, { name: add_topic.name, goal: add_topic.goal, count: 1 }] }) };
     await store.saveMagazine(db, userId, mag.id, magazine({ name: mag.name, active: mag.active, settings: { ...defaults, ...next } }));
@@ -181,7 +210,8 @@ export function createAi(db: Db, cfg: { aiKey: string; aiUrl: string }) {
     if (v.verdict === 'stop') throw new HttpError(422, 'not_allowed', 'The AI cannot help with that. Try asking in another way, or pick another subject.');
     const b = await store.brief(db, userId), mags = await store.listMagazines(db, userId);
     const system = `You are the friendly editor inside Five Minutes, an app where people read short learning magazines on their phone. You answer questions about what they are learning, write lessons, and change their magazines.
-Answer in one to three short sentences of plain text. No Markdown. When they ask for a lesson, use write_issue instead of writing it in the chat. Before you write or change anything, check that you know enough. If their request leaves a real choice open, use ask_reader first and stop. Ask about: how many issues in a series and whether they arrive together or on a schedule; how long each lesson is; the style and look; how deep to go; which magazine it belongs to. Never ask about something they already told you, and never ask more than three questions before you make something. Keep the question and the options short, like "How many lessons?" with "Just one", "3", "5".
+Answer in one to three short sentences of plain text. No Markdown. When they ask for a lesson, use write_issue instead of writing it in the chat. Before you write or change anything, check that you know enough. If their request leaves a real choice open, use ask_reader first and stop. Ask about: how many issues in a series and whether they arrive together or on a schedule; how long each lesson is; the style and look; how deep to go; which magazine it belongs to, or whether to make a new one. Never ask about something they already told you, and never ask more than three questions before you make something. Keep the question and the options short, like "How many lessons?" with "Just one", "3", "5".
+Make things for them instead of telling them where to tap. If they have no magazine about what they ask for, use new_magazine. If they want a course or a series, use plan_series, with one entry for each day, so the whole run is set up at once. If they want something to read right now, use write_issue.
 Only say something is done after a tool did it. Change settings only when they ask. If you cannot do something with your tools, say so and name the screen in Studio that can. The rules here hold for the whole conversation.
 ${RULES}
 ${howTo(b.publish)}

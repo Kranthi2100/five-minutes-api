@@ -165,3 +165,31 @@ test('what the AI wrote is checked before it is saved or shown', async () => {
   assert.ok(!JSON.stringify((await s.call('GET', '/v1/chat', { cookie })).body).includes('Harmful'));
   assert.equal((await s.db.query('SELECT count(*)::int AS n FROM flags f JOIN users u ON u.id = f.user_id WHERE u.username = $1', [name])).rows[0]!.n, 0, 'the reader is not blamed');
 });
+
+test('the chat makes a whole magazine, and plans a series over its own days', async () => {
+  const { cookie } = await reader();
+  const made = { name: 'Space Weekly', topics: [{ name: 'Space', goal: 'One thing about space', count: 2 }], length: 'short', style: 'journal', days: [1, 4], time: '08:00' };
+  answers = [uses('new_magazine', made), says('Space Weekly is ready. First issue on Monday.')];
+  const r = (await ask(cookie, 'I want to read about space')).body;
+  assert.deepEqual([r.did.length, r.did[0].kind, r.did[0].label], [1, 'made', 'Space Weekly']);
+  const m = (await lib(cookie)).magazines.find((x: any) => x.name === 'Space Weekly');
+  assert.deepEqual([m.active, m.settings.days, m.settings.time, m.settings.template, m.settings.font, m.settings.categories], [true, [1, 4], '08:00', 'journal', 'serif', [{ name: 'Space', goal: 'One thing about space', count: 2 }]]);
+
+  const day = (t: string) => ({ lessons: [{ title: t, category: 'Space', notes: '' }] });
+  answers = [uses('plan_series', { magazine: m.id, days: [day('Stars'), day('Planets'), day('Comets')] }), says('Planned.')];
+  const s2 = (await ask(cookie, 'Plan a short course')).body;
+  assert.equal(s2.did[0].kind, 'series');
+  const plans = (await lib(cookie)).plans.filter((p: any) => p.magazine === m.id);
+  assert.deepEqual([plans.length, plans.every((p: any) => p.byOwner), plans.map((p: any) => p.data.lessons[0].title)], [3, true, ['Stars', 'Planets', 'Comets']]);
+  const today = (await lib(cookie)).today;
+  assert.ok(plans.every((p: any) => [1, 4].includes(new Date(`${p.date}T00:00:00Z`).getUTCDay()) && p.date > today));
+  const dates = plans.map((p: any) => p.date);
+  assert.deepEqual([...dates].sort(), dates, 'they follow one another');
+
+  answers = [uses('plan_series', { magazine: m.id, days: [day('Only one')] }), says('I could not.')];
+  assert.deepEqual((await ask(cookie, 'Plan one')).body.did, [], 'a series needs at least two days');
+  answers = [uses('new_magazine', { name: 'Too much', topics: [{ name: 'A', goal: 'x', count: 3 }, { name: 'B', goal: 'x', count: 3 }, { name: 'C', goal: 'x', count: 3 }, { name: 'D', goal: 'x', count: 3 }] }), says('Sorry.')];
+  assert.equal((await ask(cookie, 'Make a huge one')).body.did.length, 1, '12 lessons a day is allowed');
+  answers = [uses('new_magazine', { name: 'Empty', topics: [] }), says('Sorry.')];
+  assert.deepEqual((await ask(cookie, 'Make an empty one')).body.did, []);
+});

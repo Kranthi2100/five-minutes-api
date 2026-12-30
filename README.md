@@ -56,6 +56,7 @@ Set `ANTHROPIC_API_KEY` and the server writes issues and answers the chat itself
 - Everyone gets $5 of AI in total, stored in `users.ai_credit` in millionths of a dollar. The server sets aside the highest possible price before each call and corrects it afterwards, so nobody can go over.
 - The person who owns the key pays. With 20 people the most it can cost is $100. Set a monthly limit in the Claude Console as well.
 - There is no scheduler. Issues that are due are written when their reader opens the app.
+- The chat has five tools: `new_magazine` (a whole magazine with its topics and schedule), `plan_series` (a run of issues over the magazine's coming publishing days), `write_issue` (one issue now), `plan_day` and `change_magazine`. `ask_reader` asks one question with tappable answers and stops the turn, so the chat can fill in what it needs before making anything.
 - The owner sees how much each person has used, how many messages were stopped and of what kind, never what they asked.
 - Topics, goal, notes, feedback, chat messages and lesson titles are sent to Anthropic. Passwords and the key never reach the browser or the model.
 
