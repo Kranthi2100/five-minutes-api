@@ -56,6 +56,26 @@ export const defaults: Settings = {
   days: [0, 1, 2, 3, 4, 5, 6], time: '07:30', recap: true, review: false, language: 'English',
 };
 
+const STYLE = ['template', 'font', 'cover'] as const;
+/** Settings that every magazine shares unless it has its own. Template, font and cover are one choice: the style. */
+export const GROUPS = { style: STYLE, turn: ['turn'], length: ['length'], voice: ['voice'], textSize: ['textSize'], level: ['level'], language: ['language'] } as const;
+export type Group = keyof typeof GROUPS;
+export const groupNames = Object.keys(GROUPS) as Group[];
+type Shared = typeof GROUPS[Group][number];
+export type Usual = Pick<Settings, Shared>;
+const SHARED = Object.values(GROUPS).flat() as Shared[];
+export const usualOf = (s: Usual) => Object.fromEntries(SHARED.map(k => [k, s[k]])) as Usual;
+export const sameGroup = (a: Partial<Settings>, b: Partial<Settings>, g: Group) => GROUPS[g].every(k => a[k] === b[k]);
+/** What a magazine has to store: everything except the groups that match the usual settings. */
+export const ownOnly = (s: Partial<Settings>, usual: Usual) => {
+  const drop: readonly string[] = groupNames.filter(g => sameGroup(s, usual, g)).flatMap(g => [...GROUPS[g]]);
+  return Object.fromEntries(Object.entries(s).filter(([k]) => !drop.includes(k))) as Partial<Settings>;
+};
+export function usual(v: unknown) {
+  const o = object(v, 'body', ['usual', 'everywhere']), u = object(o.usual, 'usual', SHARED);
+  return { usual: usualOf(settings({ ...defaults, ...Object.fromEntries(SHARED.map(k => [k, u[k]])) })), everywhere: list(o.everywhere ?? [], 'everywhere', 0, groupNames.length).map(g => oneOf(g, 'everywhere', groupNames)) };
+}
+
 export function settings(v: unknown): Settings {
   const o = object(v, 'settings', Object.keys(defaults));
   const time = text(o.time, 'time', 5);
@@ -78,8 +98,9 @@ export function settings(v: unknown): Settings {
   };
 }
 export function magazine(v: unknown) {
-  const o = object(v, 'magazine', ['name', 'active', 'settings']);
-  return { name: text(o.name, 'name', 40), active: o.active === undefined ? true : flag(o.active, 'active'), settings: settings(o.settings) };
+  const o = object(v, 'magazine', ['name', 'active', 'settings', 'catalog']), slug = o.catalog === undefined || o.catalog === null ? null : text(o.catalog, 'catalog', 40);
+  if (slug !== null && !/^[a-z0-9-]+$/.test(slug)) bad('catalog must be a short name');
+  return { catalog: slug, name: text(o.name, 'name', 40), active: o.active === undefined ? true : flag(o.active, 'active'), settings: settings(o.settings) };
 }
 
 export type Look = Partial<Pick<Settings, 'template' | 'turn' | 'textSize'>>;

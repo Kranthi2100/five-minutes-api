@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { embedded } from '../src/db.ts';
 import { library } from '../src/store.ts';
+import { defaults, usualOf } from '../src/validate.ts';
 
 const file = (n: string) => readFileSync(new URL(`../migrations/${n}`, import.meta.url), 'utf8');
 
@@ -23,6 +24,16 @@ test('an existing library keeps its topics, issues and progress', async () => {
   await db.query(`UPDATE magazines SET settings = settings || '{"turn": "curl"}' WHERE user_id = $1`, [one]);
   await db.query(`UPDATE magazines SET settings = settings || '{"turn": "fade"}' WHERE user_id = $1`, [three]);
   await db.exec(file('005_slide_and_saved.sql'));
+  // Usual settings come from the first magazine, and every magazine looks the same as before.
+  const raw = async () => (await db.query("SELECT id, user_id, settings FROM magazines ORDER BY id")).rows;
+  await db.query(`INSERT INTO magazines (user_id, name, settings, created_at) VALUES ($1, 'Second', '{"template": "journal", "font": "serif", "voice": "eli5"}', now() + interval '1 day'), ($1, 'Third', '{}', now() + interval '2 days')`, [one]);
+  const was = new Map((await raw()).map(m => [m.id, { ...defaults, ...m.settings }]));
+  await db.exec(file('006_usual_settings.sql'));
+  for (const u of [one, three, none, empty]) for (const m of (await library(db, u)).magazines) assert.deepEqual(m.settings, was.get(m.id));
+  const first = (await library(db, one)).magazines[0]!;
+  assert.deepEqual((await library(db, one)).usual, usualOf(first.settings));
+  const kept = (await raw()).filter(m => m.user_id === one).map(m => Object.keys(m.settings).filter(k => k in usualOf(defaults)).sort().join());
+  assert.deepEqual(kept.sort(), ['', 'cover,font,length,level,template,voice', 'length,level'].sort());
   const turn = async (id: string) => (await library(db, id)).magazines[0]!.settings.turn;
   assert.deepEqual([await turn(one), await turn(three), await turn(none)], ['slide', 'fade', 'slide']);
   const counts = async (id: string) => (await library(db, id)).magazines[0]!.settings.categories.map(c => c.count);

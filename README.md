@@ -47,7 +47,7 @@ Online, the first account can only be created with `SETUP_CODE`. After that, sig
 
 ## What it stores
 
-A library has magazines, each with its own look, length, categories and schedule. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked Claude for.
+A library has magazines, each with its own look, length, categories and schedule. Settings most people want everywhere (style, page turn, length, voice, text size, level, language) are stored once per person as their usual settings, and a magazine stores only the ones it changes. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked Claude for.
 
 ## How Claude connects
 

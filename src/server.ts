@@ -5,7 +5,7 @@ import { limiter } from './limits.ts';
 import { sameSecret } from './secrets.ts';
 import { site } from './site.ts';
 import * as store from './store.ts';
-import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, profile, saved, text } from './validate.ts';
+import { feedback, HttpError, int, issue, look, magazine, object, oneOf, plan, profile, saved, text, usual } from './validate.ts';
 
 const MAX_BODY = 256 * 1024;
 
@@ -92,6 +92,7 @@ export function createApp(db: Db, cfg: Config) {
   const done = { status: 204 };
   web('GET', '/v1/library', async (_, u) => ({ body: await store.library(db, u.id) }));
   web('PUT', '/v1/profile', async (c, u) => { await store.saveProfile(db, u.id, profile(await c.body())); return done; });
+  web('PUT', '/v1/usual', async (c, u) => { const b = usual(await c.body()); await store.saveUsual(db, u.id, b.usual, b.everywhere); return done; });
   web('POST', '/v1/magazines', async (c, u) => ({ status: 201, body: await store.addMagazine(db, u.id, magazine(await c.body())) }));
   web('PUT', '/v1/magazines/:id', async (c, u) => { await store.saveMagazine(db, u.id, uuid(c.params[0]!), magazine(await c.body())); return done; });
 

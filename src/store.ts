@@ -1,6 +1,6 @@
 import type { Db, Queryable, Row } from './db.ts';
 import { checkPassword, hashPassword, secret, sha256 } from './secrets.ts';
-import { defaults, HttpError, MAX_LESSONS, type IssueInput, type Look, type PlanData, type Profile, type Settings } from './validate.ts';
+import { defaults, GROUPS, HttpError, MAX_LESSONS, ownOnly, usualOf, type Group, type IssueInput, type Look, type PlanData, type Profile, type Settings, type Usual } from './validate.ts';
 
 // Every function that touches someone's data takes their user id and filters by it.
 export const SESSION_DAYS = 30;
@@ -72,17 +72,52 @@ export async function getProfile(db: Queryable, userId: string): Promise<Profile
 export const saveProfile = (db: Db, userId: string, p: Profile) =>
   db.query('INSERT INTO preferences (user_id, data) VALUES ($1, $2::jsonb) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated_at = now()', [userId, JSON.stringify(p)]);
 
-type Magazine = { id: string; name: string; active: boolean; settings: Settings };
+type Magazine = { id: string; name: string; active: boolean; catalog: string | null; settings: Settings };
+type Input = Omit<Magazine, 'id'>;
+export const getUsual = async (q: Queryable, userId: string): Promise<Usual> => ({ ...usualOf(defaults), ...(await q.query('SELECT usual FROM users WHERE id = $1', [userId])).rows[0]?.usual });
+const storeUsual = (q: Queryable, userId: string, u: Usual) => q.query('UPDATE users SET usual = $2::jsonb WHERE id = $1', [userId, JSON.stringify(u)]);
 export const listMagazines = async (db: Queryable, userId: string) =>
-  (await db.query('SELECT id, name, active, settings FROM magazines WHERE user_id = $1 ORDER BY created_at, id', [userId])).rows.map(m => ({ ...m, settings: { ...defaults, ...m.settings } }) as Magazine);
-export const addMagazine = (db: Db, userId: string, m: Omit<Magazine, 'id'>) => db.tx(async q => {
+  (await db.query('SELECT m.id, m.name, m.active, m.catalog, m.settings, u.usual FROM magazines m JOIN users u ON u.id = m.user_id WHERE m.user_id = $1 ORDER BY m.created_at, m.id', [userId])).rows
+    .map(({ usual, ...m }) => ({ ...m, settings: { ...defaults, ...usual, ...m.settings } }) as Magazine);
+
+const MAX_ACTIVE = 12;
+const room = (all: Magazine[]) => { if (all.filter(m => m.active).length >= MAX_ACTIVE) throw new HttpError(409, 'too_many', `You can have up to ${MAX_ACTIVE} magazines at once. Unsubscribe from one first.`); };
+/** When a magazine's page turn or text size changes, older one-issue choices would hide it, so they go. */
+const forgetLooks = async (q: Queryable, id: string, keys: string[]) => { if (keys.length) await q.query('UPDATE issues SET look = look - $2::text[] WHERE magazine_id = $1', [id, keys]); };
+const changed = (a: Settings, b: Settings) => (['turn', 'textSize'] as const).filter(k => a[k] !== b[k]);
+
+/** Subscribing again to a ready-made magazine starts the old one again, with its own settings and issues. */
+export const addMagazine = (db: Db, userId: string, m: Input) => db.tx(async q => {
   await lockUser(q, userId);
-  if ((await q.query('SELECT count(*)::int AS n FROM magazines WHERE user_id = $1', [userId])).rows[0]!.n >= 12) throw new HttpError(409, 'too_many', 'You can have up to 12 magazines');
-  return (await q.query('INSERT INTO magazines (user_id, name, active, settings) VALUES ($1, $2, $3, $4::jsonb) RETURNING id', [userId, m.name, m.active, JSON.stringify(m.settings)])).rows[0]!;
+  const all = await listMagazines(q, userId), old = m.catalog && all.find(x => x.catalog === m.catalog);
+  if (old && old.active) return { id: old.id };
+  room(all);
+  if (old) { await q.query('UPDATE magazines SET active = true WHERE id = $1', [old.id]); return { id: old.id }; }
+  if (all.length >= 50) throw new HttpError(409, 'too_many', 'You can have up to 50 magazines, counting the ones you stopped');
+  const { rows } = await q.query('INSERT INTO magazines (user_id, name, active, catalog, settings) VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING id', [userId, m.name, m.active, m.catalog, JSON.stringify(ownOnly(m.settings, await getUsual(q, userId)))]);
+  return { id: rows[0]!.id as string };
 });
-export async function saveMagazine(db: Db, userId: string, id: string, m: Omit<Magazine, 'id'>) {
-  one(await db.query('UPDATE magazines SET name = $3, active = $4, settings = $5::jsonb WHERE id = $1 AND user_id = $2 RETURNING id', [id, userId, m.name, m.active, JSON.stringify(m.settings)]));
-}
+export const saveMagazine = (db: Db, userId: string, id: string, m: Input) => db.tx(async q => {
+  await lockUser(q, userId);
+  const all = await listMagazines(q, userId), old = all.find(x => x.id === id);
+  if (!old) throw notFound();
+  if (m.active && !old.active) room(all);
+  // With only one magazine, its settings are the usual ones. The next magazine then starts the same way.
+  const usual = all.length === 1 ? usualOf(m.settings) : await getUsual(q, userId);
+  if (all.length === 1) await storeUsual(q, userId, usual);
+  await q.query('UPDATE magazines SET name = $2, active = $3, settings = $4::jsonb WHERE id = $1', [id, m.name, m.active, JSON.stringify(ownOnly(m.settings, usual))]);
+  await forgetLooks(q, id, changed(old.settings, m.settings));
+});
+/** Changes the shared settings. Magazines with their own choice keep it, except for the groups named in `everywhere`. */
+export const saveUsual = (db: Db, userId: string, usual: Usual, everywhere: Group[]) => db.tx(async q => {
+  await lockUser(q, userId);
+  const before = await listMagazines(q, userId), reset: readonly string[] = everywhere.flatMap(g => [...GROUPS[g]]);
+  const own = (await q.query('SELECT id, settings FROM magazines WHERE user_id = $1', [userId])).rows;
+  await storeUsual(q, userId, usual);
+  for (const m of own) await q.query('UPDATE magazines SET settings = $2::jsonb WHERE id = $1', [m.id, JSON.stringify(ownOnly(Object.fromEntries(Object.entries(m.settings).filter(([k]) => !reset.includes(k))), usual))]);
+  const looks = ['template', 'turn', 'textSize'].filter(k => reset.includes(k));
+  for (const m of await listMagazines(q, userId)) await forgetLooks(q, m.id, [...new Set([...looks, ...changed(before.find(b => b.id === m.id)!.settings, m.settings)])]);
+});
 
 /* Issues */
 const one = (r: { rows: Row[] }) => { if (!r.rows[0]) throw notFound(); return r.rows[0]; };
@@ -175,8 +210,8 @@ export const answerRequest = async (db: Db, userId: string, id: string, reply: s
 
 /** One call with everything the app shows outside an open issue. */
 export async function library(db: Db, userId: string) {
-  const [profile, magazines, issues, plans, requests] = await Promise.all([getProfile(db, userId), listMagazines(db, userId), listIssues(db, userId), listPlans(db, userId), listRequests(db, userId)]);
-  return { ...profile, today: dayIn(profile.timezone), magazines, issues, plans, requests };
+  const [profile, usual, magazines, issues, plans, requests] = await Promise.all([getProfile(db, userId), getUsual(db, userId), listMagazines(db, userId), listIssues(db, userId), listPlans(db, userId), listRequests(db, userId)]);
+  return { ...profile, today: dayIn(profile.timezone), usual, magazines, issues, plans, requests };
 }
 
 const VOICE: Record<string, string> = { tutor: 'a concise tutor', eli5: 'explain it like I am five, with everyday comparisons', mentor: 'a senior mentor sharing hard-won advice', storyteller: 'a storyteller', socratic: 'Socratic, leading with questions' };
