@@ -67,7 +67,7 @@ export const cancelInvite = async (db: Db, id: string) => { one(await db.query('
 /** Removes a person with their whole library. The owner cannot be removed. */
 export const removePerson = async (db: Db, id: string) => { one(await db.query('DELETE FROM users WHERE id = $1 AND NOT owner RETURNING id', [id])); };
 
-/* Tokens for Claude */
+/* Tokens for the AI writer */
 export async function createToken(db: Db, userId: string, name: string, days: number) {
   const token = secret('fm_');
   return db.tx(async q => {
@@ -145,7 +145,7 @@ export const saveMagazine = (db: Db, userId: string, id: string, m: Input) => db
   if (all.length === 1) await storeUsual(q, userId, usual);
   await q.query('UPDATE magazines SET name = $2, active = $3, settings = $4::jsonb WHERE id = $1', [id, m.name, m.active, JSON.stringify(ownOnly(m.settings, usual))]);
   await forgetLooks(q, id, changed(old.settings, m.settings));
-  // Claude's own ideas for coming days were made for the old topics, so they go. What the owner planned stays.
+  // The AI's own ideas for coming days were made for the old topics, so they go. What the owner planned stays.
   const shape = ({ categories, days, time }: Settings) => JSON.stringify([categories, days, time]);
   if (shape(old.settings) !== shape(m.settings)) await q.query("DELETE FROM plans WHERE magazine_id = $1 AND status = 'planned' AND NOT by_owner", [id]);
 });
@@ -237,7 +237,7 @@ export async function savePlan(db: Db, userId: string, id: string, p: PlanInput)
   await ownMagazine(db, userId, p.magazine);
   one(await db.query("UPDATE plans SET magazine_id = $3, date = $4, status = $5, by_owner = true, data = $6::jsonb WHERE id = $1 AND user_id = $2 AND status <> 'done' RETURNING id", [id, userId, p.magazine, p.date, p.skipped ? 'skipped' : 'planned', JSON.stringify(p.data)]));
 }
-/** Claude can fill empty days and rework its own ideas, but never a day the owner has edited or skipped. */
+/** The AI can fill empty days and rework its own ideas, but never a day the owner has edited or skipped. */
 export const suggestPlan = (db: Db, userId: string, p: PlanInput) => db.tx(async q => {
   await lockUser(q, userId);
   await ownMagazine(q, userId, p.magazine);
@@ -250,7 +250,7 @@ export const listRequests = async (db: Queryable, userId: string) =>
   (await db.query("SELECT id, text, reply, done_at IS NOT NULL AS done FROM requests WHERE user_id = $1 AND (done_at IS NULL OR done_at > now() - interval '7 days') ORDER BY created_at DESC LIMIT 30", [userId])).rows;
 export const addRequest = (db: Db, userId: string, text: string) => db.tx(async q => {
   await lockUser(q, userId);
-  if ((await q.query('SELECT count(*)::int AS n FROM requests WHERE user_id = $1 AND done_at IS NULL', [userId])).rows[0]!.n >= 20) throw new HttpError(409, 'too_many', 'Claude has 20 requests waiting. Remove one first.');
+  if ((await q.query('SELECT count(*)::int AS n FROM requests WHERE user_id = $1 AND done_at IS NULL', [userId])).rows[0]!.n >= 20) throw new HttpError(409, 'too_many', 'You have 20 requests waiting. Remove one first.');
   await q.query('INSERT INTO requests (user_id, text) VALUES ($1, $2)', [userId, text]);
 });
 export const deleteRequest = async (db: Db, userId: string, id: string) => { one(await db.query('DELETE FROM requests WHERE id = $1 AND user_id = $2 RETURNING id', [id, userId])); };
@@ -268,7 +268,7 @@ async function everything(db: Db, userId: string) {
 
 const VOICE: Record<string, string> = { tutor: 'a concise tutor', eli5: 'explain it like I am five, with everyday comparisons', mentor: 'a senior mentor sharing hard-won advice', storyteller: 'a storyteller', socratic: 'Socratic, leading with questions' };
 
-/** Everything Claude needs to write what is due, in one call. */
+/** Everything the AI needs to write what is due, in one call. */
 export async function brief(db: Db, userId: string) {
   const { timezone, goal, today, magazines, issues, plans, requests } = await everything(db, userId);
   const active = magazines.filter(m => m.active);

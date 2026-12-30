@@ -1,6 +1,6 @@
 # five-minutes-api
 
-Backend for Five Minutes, a daily learning magazine that Claude writes for you. Node and Postgres, with one runtime dependency (`pg`).
+Backend for Five Minutes, a daily learning magazine that your AI assistant writes for you. Node and Postgres, with one runtime dependency (`pg`).
 
 ## Run it locally
 
@@ -47,11 +47,11 @@ Online, the first account can only be created with `SETUP_CODE`, and it becomes 
 
 ## What it stores
 
-A library has magazines, each with its own look, length, categories and schedule. Settings most people want everywhere (style, page turn, length, voice, text size, level, language) are stored once per person as their usual settings, and a magazine stores only the ones it changes. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked Claude for.
+A library has magazines, each with its own look, length, categories and schedule. Settings most people want everywhere (style, page turn, length, voice, text size, level, language) are stored once per person as their usual settings, and a magazine stores only the ones it changes. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked the AI for.
 
-## How Claude connects
+## How an AI connects
 
-The app creates a token. Claude sends it as `Authorization: Bearer fm_...` to these routes, the only ones a token can open:
+Any assistant that can make web requests works. The app creates a token, and the AI sends it as `Authorization: Bearer fm_...` to these routes, the only ones a token can open:
 
 | Route | What it does |
 | --- | --- |
@@ -60,7 +60,7 @@ The app creates a token. Claude sends it as `Authorization: Bearer fm_...` to th
 | `POST /v1/agent/plan` | Suggests lessons for a day the reader has not planned or skipped |
 | `POST /v1/agent/requests/:id/done` | Answers a request |
 
-An existing issue is never overwritten, and sending the same content for the same date twice keeps one copy. Issues stay drafts until the reader publishes them when a magazine has review switched on. Each topic can have its own days and time. Topics that arrive together make one issue. Claude can write the whole day in one run: an issue sent with a `slot` stays hidden until that time.
+An existing issue is never overwritten, and sending the same content for the same date twice keeps one copy. Issues stay drafts until the reader publishes them when a magazine has review switched on. Each topic can have its own days and time. Topics that arrive together make one issue. The AI can write the whole day in one run: an issue sent with a `slot` stays hidden until that time.
 
 ## Backups
 

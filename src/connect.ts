@@ -34,7 +34,7 @@ try {
   await migrate(db);
   writeFileSync(file, text.replace(/^DATABASE_URL=.*$/m, () => `DATABASE_URL=${full}`), { mode: 0o600 });
   chmodSync(file, 0o600);
-  console.log('Tables are ready and .env is saved. You can go back to Claude.');
+  console.log('Tables are ready and .env is saved. You can close this window.');
 } catch (e) {
   console.error(`Could not connect: ${e instanceof Error ? e.message : e}\nNothing was saved. Check the password and run this again.`);
   process.exitCode = 1;

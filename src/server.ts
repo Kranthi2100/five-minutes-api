@@ -50,7 +50,7 @@ export function createApp(db: Db, cfg: Config) {
     return fn(c, user);
   });
   const boss = (method: string, path: string, fn: (c: Ctx, u: User) => Promise<Reply>) => web(method, path, async (c, u) => { if (!u.owner) throw new HttpError(403, 'owner_only', 'Only the owner can do this'); return fn(c, u); });
-  /** Claude's token opens the agent routes and nothing else. */
+  /** The AI's token opens the agent routes and nothing else. */
   const agent = (method: string, path: string, fn: (c: Ctx, t: { id: string; userId: string }) => Promise<Reply>) => add(method, path, async c => {
     limit(`agent-ip:${c.ip}`, 240, 60);
     const token = /^Bearer (fm_[\w-]{43})$/.exec(c.req.headers.authorization ?? '')?.[1];
