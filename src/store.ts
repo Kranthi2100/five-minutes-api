@@ -141,12 +141,12 @@ export const saveMagazine = (db: Db, userId: string, id: string, m: Input) => db
   if (!old) throw notFound();
   if (m.active && !old.active) room(all);
   // With only one magazine, its settings are the usual ones. The next magazine then starts the same way.
-  const usual = all.length === 1 ? usualOf(m.settings) : await getUsual(q, userId);
-  if (all.length === 1) await storeUsual(q, userId, usual);
+  const only = all.length === 1 && m.settings.follow, usual = only ? usualOf(m.settings) : await getUsual(q, userId);
+  if (only) await storeUsual(q, userId, usual);
   await q.query('UPDATE magazines SET name = $2, active = $3, settings = $4::jsonb WHERE id = $1', [id, m.name, m.active, JSON.stringify(ownOnly(m.settings, usual))]);
   await forgetLooks(q, id, changed(old.settings, m.settings));
   // The AI's own ideas for coming days were made for the old topics, so they go. What the owner planned stays.
-  const shape = ({ categories, days, time }: Settings) => JSON.stringify([categories, days, time]);
+  const shape = ({ categories, days, time }: Settings) => JSON.stringify([categories.map(c => [c.name, c.goal, c.count, c.days, c.time]), days, time]);
   if (shape(old.settings) !== shape(m.settings)) await q.query("DELETE FROM plans WHERE magazine_id = $1 AND status = 'planned' AND NOT by_owner", [id]);
 });
 /** Changes the shared settings. Magazines with their own choice keep it, except for the groups named in `everywhere`. */
@@ -237,6 +237,8 @@ export async function savePlan(db: Db, userId: string, id: string, p: PlanInput)
   await ownMagazine(db, userId, p.magazine);
   one(await db.query("UPDATE plans SET magazine_id = $3, date = $4, status = $5, by_owner = true, data = $6::jsonb WHERE id = $1 AND user_id = $2 AND status <> 'done' RETURNING id", [id, userId, p.magazine, p.date, p.skipped ? 'skipped' : 'planned', JSON.stringify(p.data)]));
 }
+/** Forgets what was planned or skipped, so the day follows the topics again. */
+export const deletePlan = async (db: Db, userId: string, id: string) => { one(await db.query("DELETE FROM plans WHERE id = $1 AND user_id = $2 AND status <> 'done' RETURNING id", [id, userId])); };
 /** The AI can fill empty days and rework its own ideas, but never a day the owner has edited or skipped. */
 export const suggestPlan = (db: Db, userId: string, p: PlanInput) => db.tx(async q => {
   await lockUser(q, userId);
@@ -266,6 +268,10 @@ async function everything(db: Db, userId: string) {
   return { ...profile, today: dayIn(profile.timezone), backedUp: me.rows[0]?.backed_up_at ?? null, usual, magazines, issues, plans, requests };
 }
 
+const LAYOUT: Record<string, string> = {
+  tutorial: 'tutorial: explain one idea step by step', 'deep dive': 'deep dive: one idea in depth, and why it works', flashcard: 'flashcard: the question first, then a short answer', quiz: 'quiz: teach through questions',
+  lab: 'lab: something small to try, with steps', 'case study': 'case study: one real example and what it shows', recap: 'recap: go over what was already covered',
+};
 const VOICE: Record<string, string> = { tutor: 'a concise tutor', eli5: 'explain it like I am five, with everyday comparisons', mentor: 'a senior mentor sharing hard-won advice', storyteller: 'a storyteller', socratic: 'Socratic, leading with questions' };
 
 /** Everything the AI needs to write what is due, in one call. */
@@ -275,11 +281,19 @@ export async function brief(db: Db, userId: string) {
   const paused = goal?.paused ?? false;
   const describe = (m: Magazine, slot: string, topics: Category[], plan?: Row, planned: PlanData['lessons'] = []) => {
     const s = m.settings, d = plan?.data as PlanData | undefined, mine = issues.filter(i => i.magazine === m.id), length = d?.length ?? s.length;
+    /** A topic's own choices. Level, language and extras are listed only where they differ from the rest of the issue. */
+    const write = (name: string, l: { voice?: string; layout?: string } = {}) => {
+      const c = s.categories.find(x => low(x.name) === low(name)), own = c && [c.quotes, c.code, c.takeaways, c.check].some(x => x !== undefined);
+      return {
+        voice: VOICE[l.voice ?? c?.voice ?? s.voice], layout: LAYOUT[l.layout ?? c?.layout ?? s.layout], ...(c?.level && { level: c.level }), ...(c?.language && { language: c.language }),
+        ...(own && { include: { quote: c.quotes ?? s.quotes, code: c.code ?? s.code, takeaways: c.takeaways ?? s.takeaways, question: c.check ?? s.check } }),
+      };
+    };
     return {
       magazine: m.id, name: m.name, date: today, ...(plan && { plan: plan.id }), length, language: s.language, level: s.level, notes: s.notes, slot, deliverBy: slot,
       lessons: planned.length
-        ? planned.map(l => ({ title: l.title || 'your choice', category: l.category, voice: VOICE[l.voice ?? s.voice], layout: l.layout ?? s.layout, notes: l.notes }))
-        : topics.flatMap(c => Array.from({ length: c.count }, () => ({ title: 'your choice', category: c.name, goal: c.goal, voice: VOICE[s.voice], layout: s.layout }))).slice(0, MAX_LESSONS),
+        ? planned.map(l => ({ title: l.title || 'your choice', category: l.category, ...write(l.category, l), notes: l.notes }))
+        : topics.flatMap(c => Array.from({ length: c.count }, () => ({ title: 'your choice', category: c.name, goal: c.goal, ...write(c.name) }))).slice(0, MAX_LESSONS),
       include: { quote: s.quotes, code: s.code, takeaways: s.takeaways, question: s.check },
       ...(!d && s.recap && (mine.length + 1) % 7 === 0 && { recap: `Make this a recap of: ${mine.slice(0, 6).flatMap(i => i.lessons.map((l: Row) => l.title)).join('; ')}` }),
     };
@@ -305,7 +319,7 @@ export async function brief(db: Db, userId: string) {
         long: 'Each lesson is a full read. Put the opening in body and every further page in sections, 60 to 120 words each, 3 to 7 sections, in paragraphs of up to 60 words.',
       },
       fit: 'Readers see one phone screen at a time and never scroll. The first sentence of body stands alone under the title, so make it a complete thought of 30 to 160 characters. Keep quote under 90 characters, takeaways to 3 of under 60 characters, question under 120, answer under 250 and code to 12 short lines.',
-      rules: ['Send one request for each entry in due, with exactly the lessons it lists, even if its time is later today. The app holds each issue until then.', 'When the owner asks for an issue now, leave slot out.', 'If nothingDue is true, publish nothing unless the owner asks.', 'Plain text only; Markdown and HTML are shown literally.', 'Do not repeat a subject in alreadyCovered.', 'Adjust difficulty using recentFeedback.'],
+      rules: ['Send one request for each entry in due, with exactly the lessons it lists, even if its time is later today. The app holds each issue until then.', 'A level, language or include on a lesson replaces the one of its issue, for that lesson only.', 'When the owner asks for an issue now, leave slot out.', 'If nothingDue is true, publish nothing unless the owner asks.', 'Plain text only; Markdown and HTML are shown literally.', 'Do not repeat a subject in alreadyCovered.', 'Adjust difficulty using recentFeedback.'],
     },
     planAhead: { method: 'POST', path: '/v1/agent/plan', body: { magazine: 'from emptyDays', date: 'from emptyDays', lessons: [{ title: 'lesson title', category: 'one of its categories' }] }, rule: 'After publishing, suggest lessons for each entry in emptyDays, using its topics and their lesson counts. Send one request each.' },
     answer: { method: 'POST', path: '/v1/agent/requests/ID/done', body: { reply: 'one line on what you did' }, rule: 'Act on each entry in requests using only these endpoints, then close it. If you cannot do it, say so in the reply.' },

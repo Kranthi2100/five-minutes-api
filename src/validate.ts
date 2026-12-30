@@ -42,19 +42,23 @@ export const LAYOUTS = ['tutorial', 'deep dive', 'flashcard', 'quiz', 'lab', 'ca
 const KINDS = ['lesson', 'fact', 'question', 'code', 'quote', 'word'] as const;
 export const MAX_LESSONS = 12;
 
+/** How lessons are written. A topic can have its own; whatever it leaves out follows its magazine. */
+export type Writing = Pick<Settings, 'voice' | 'layout' | 'level' | 'language' | 'quotes' | 'code' | 'takeaways' | 'check'>;
 /** A topic. Without its own days or time it follows the magazine's. */
-export type Category = { name: string; goal: string; count: number; days?: number[]; time?: string };
+export type Category = { name: string; goal: string; count: number; days?: number[]; time?: string } & Partial<Writing>;
 export type Settings = {
   template: typeof TEMPLATES[number]; inks: number; artStyle: string; font: string; cover: string; coverLines: boolean; largeNumber: boolean;
   length: typeof LENGTHS[number]; split: boolean; turn: typeof TURNS[number]; textSize: number;
   categories: Category[]; voice: typeof VOICES[number]; layout: typeof LAYOUTS[number]; quotes: boolean; code: boolean; takeaways: boolean; check: boolean; level: string; notes: string;
   days: number[]; time: string; recap: boolean; review: boolean; language: string;
+  /** Off: the magazine keeps its own copy of the shared settings, so changing the usual ones does not reach it. */
+  follow: boolean;
 };
 export const defaults: Settings = {
   template: 'poster', inks: 0, artStyle: 'risograph', font: 'grotesk', cover: 'full', coverLines: true, largeNumber: true,
   length: 'short', split: true, turn: 'slide', textSize: 18,
   categories: [], voice: 'tutor', layout: 'tutorial', quotes: true, code: true, takeaways: true, check: true, level: 'beginner', notes: '',
-  days: [0, 1, 2, 3, 4, 5, 6], time: '07:30', recap: true, review: false, language: 'English',
+  days: [0, 1, 2, 3, 4, 5, 6], time: '07:30', recap: true, review: false, language: 'English', follow: true,
 };
 
 const STYLE = ['template', 'font', 'cover'] as const;
@@ -67,8 +71,9 @@ export type Usual = Pick<Settings, Shared>;
 const SHARED = Object.values(GROUPS).flat() as Shared[];
 export const usualOf = (s: Usual) => Object.fromEntries(SHARED.map(k => [k, s[k]])) as Usual;
 export const sameGroup = (a: Partial<Settings>, b: Partial<Settings>, g: Group) => GROUPS[g].every(k => a[k] === b[k]);
-/** What a magazine has to store: everything except the groups that match the usual settings. */
+/** What a magazine has to store: everything except the groups that match the usual settings, or simply everything when it does not follow them. */
 export const ownOnly = (s: Partial<Settings>, usual: Usual) => {
+  if (s.follow === false) return { ...usual, ...s };
   const drop: readonly string[] = groupNames.filter(g => sameGroup(s, usual, g)).flatMap(g => [...GROUPS[g]]);
   return Object.fromEntries(Object.entries(s).filter(([k]) => !drop.includes(k))) as Partial<Settings>;
 };
@@ -78,15 +83,22 @@ export function usual(v: unknown) {
 }
 
 const clock = (v: unknown, name: string) => { const t = text(v, name, 5); return /^([01]\d|2[0-3]):[0-5]\d$/.test(t) ? t : bad(`${name} must be written HH:MM`); };
+const LEVELS = ['beginner', 'intermediate', 'advanced'], LANGUAGES = ['English', 'Spanish', 'French', 'German'];
+const WRITING: { [K in keyof Writing]: (v: unknown, name: string) => Writing[K] } = {
+  voice: (v, n) => oneOf(v, n, VOICES), layout: (v, n) => oneOf(v, n, LAYOUTS), level: (v, n) => oneOf(v, n, LEVELS), language: (v, n) => oneOf(v, n, LANGUAGES),
+  quotes: (v, n) => flag(v, n), code: (v, n) => flag(v, n), takeaways: (v, n) => flag(v, n), check: (v, n) => flag(v, n),
+};
+const writingKeys = Object.keys(WRITING) as (keyof Writing)[];
 const weekdays = (v: unknown, name: string) => [...new Set(list(v, name, 0, 7).map(d => int(d, 'day', 0, 6)))].sort();
 
 export function settings(v: unknown): Settings {
   const o = object(v, 'settings', Object.keys(defaults));
   const time = clock(o.time, 'time'), days = weekdays(o.days, 'days');
   const categories = list(o.categories, 'categories', 0, 12).map((c, i) => {
-    const n = `categories[${i}]`, x = object(c, n, ['name', 'goal', 'count', 'days', 'time']);
+    const n = `categories[${i}]`, x = object(c, n, ['name', 'goal', 'count', 'days', 'time', ...writingKeys]);
     return { name: text(x.name, `${n}.name`, 60), goal: text(x.goal, `${n}.goal`, 300, 0), count: int(x.count, `${n}.count`, 0, 6),
-      ...(x.days !== undefined && { days: weekdays(x.days, `${n}.days`) }), ...(x.time !== undefined && { time: clock(x.time, `${n}.time`) }) };
+      ...(x.days !== undefined && { days: weekdays(x.days, `${n}.days`) }), ...(x.time !== undefined && { time: clock(x.time, `${n}.time`) }),
+      ...Object.fromEntries(writingKeys.filter(k => x[k] !== undefined).map(k => [k, WRITING[k](x[k], `${n}.${k}`)])) };
   });
   if (new Set(categories.map(c => c.name.toLowerCase())).size < categories.length) bad('Two topics have the same name');
   // Topics that arrive together make one issue.
@@ -102,9 +114,11 @@ export function settings(v: unknown): Settings {
     length: oneOf(o.length, 'length', LENGTHS), split: flag(o.split, 'split'), turn: oneOf(o.turn, 'turn', TURNS), textSize: int(o.textSize, 'textSize', 14, 24),
     categories, voice: oneOf(o.voice, 'voice', VOICES), layout: oneOf(o.layout, 'layout', LAYOUTS),
     quotes: flag(o.quotes, 'quotes'), code: flag(o.code, 'code'), takeaways: flag(o.takeaways, 'takeaways'), check: flag(o.check, 'check'),
-    level: oneOf(o.level, 'level', ['beginner', 'intermediate', 'advanced']), notes: text(o.notes, 'notes', 1000, 0),
+    level: oneOf(o.level, 'level', LEVELS), notes: text(o.notes, 'notes', 1000, 0),
     days, time, recap: flag(o.recap, 'recap'), review: flag(o.review, 'review'),
-    language: oneOf(o.language, 'language', ['English', 'Spanish', 'French', 'German']),
+    language: oneOf(o.language, 'language', LANGUAGES),
+    // Backups made before this existed leave it out.
+    follow: o.follow === undefined ? true : flag(o.follow, 'follow'),
   };
 }
 export function magazine(v: unknown) {

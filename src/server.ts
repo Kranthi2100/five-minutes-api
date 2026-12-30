@@ -126,6 +126,7 @@ export function createApp(db: Db, cfg: Config) {
   web('POST', '/v1/issues/:id/lessons/:n/read', async (c, u) => { await store.markRead(db, u.id, uuid(c.params[0]!), int(Number(c.params[1]), 'lesson', 0, 11)); return done; });
 
   web('POST', '/v1/plan', async (c, u) => ({ status: 201, body: await store.addPlan(db, u.id, plan(await c.body(), true)) }));
+  web('DELETE', '/v1/plan/:id', async (c, u) => { await store.deletePlan(db, u.id, uuid(c.params[0]!)); return done; });
   web('PUT', '/v1/plan/:id', async (c, u) => { await store.savePlan(db, u.id, uuid(c.params[0]!), plan(await c.body(), true)); return done; });
   web('POST', '/v1/requests', async (c, u) => { await store.addRequest(db, u.id, text(object(await c.body(), 'body', ['text']).text, 'text', 500)); return done; });
   web('DELETE', '/v1/requests/:id', async (c, u) => { await store.deleteRequest(db, u.id, uuid(c.params[0]!)); return done; });
