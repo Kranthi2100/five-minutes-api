@@ -13,6 +13,7 @@
     "connect": "node --env-file=.env src/connect.ts",
     "web": "npm --prefix ../five-minutes-web run build && rm -rf public && cp -R ../five-minutes-web/dist public",
     "check": "tsc --noEmit",
+    "safety": "node --env-file-if-exists=.env src/try-safety.ts",
     "test": "node --test 'test/*.test.ts'"
   },
   "dependencies": {

@@ -113,6 +113,14 @@ export function createApp(db: Db, cfg: Config) {
   const paid = (id: string) => { limit(`ai:${id}`, 60, 3600); if (!ai.on) throw new HttpError(503, 'ai_off', 'The app’s AI is not set up on this server'); };
   web('PUT', '/v1/writer', async (c, u) => { await store.saveWriter(db, u.id, oneOf(object(await c.body(), 'body', ['writer']).writer, 'writer', ['app', 'own'])); return done; });
   web('POST', '/v1/write', async (_, u) => { paid(u.id); return { body: await ai.writeNext(u.id) }; });
+  web('POST', '/v1/errors', async (c, u) => {
+    limit(`err:${u.id}`, 20, 3600);
+    const b = object(await c.body(4096), 'body', ['at', 'message', 'agent']);
+    await store.addError(db, u.id, text(b.at, 'at', 80), text(b.message, 'message', 300), typeof b.agent === 'string' ? b.agent.slice(0, 160) : '');
+    return done;
+  });
+  boss('GET', '/v1/errors', async () => ({ body: await store.listErrors(db) }));
+  boss('DELETE', '/v1/errors', async () => { await store.clearErrors(db); return done; });
   web('GET', '/v1/chat', async (_, u) => ({ body: await store.listChat(db, u.id, 60) }));
   web('POST', '/v1/chat', async (c, u) => { paid(u.id); return { body: await ai.chat(u.id, text(object(await c.body(), 'body', ['text']).text, 'text', 1000)) }; });
   web('DELETE', '/v1/chat', async (_, u) => { await store.clearChat(db, u.id); return done; });

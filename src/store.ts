@@ -62,7 +62,7 @@ const SPENT = `coalesce(sum(c.cost), 0)::int AS used, count(c.id) FILTER (WHERE 
 /** Who is here and what the app's AI has cost for each of them. Never what they read or asked. */
 export async function listPeople(db: Db, ownerId: string) {
   const [people, total, invites] = await Promise.all([
-    db.query(`SELECT u.id, u.username, u.created_at AS "joinedAt", u.id = $1 AS me, u.ai_credit AS credit, u.writer, ${SPENT} FROM users u LEFT JOIN ai_calls c ON c.user_id = u.id GROUP BY u.id ORDER BY u.id <> $1, u.created_at`, [ownerId]),
+    db.query(`SELECT u.id, u.username, u.created_at AS "joinedAt", u.id = $1 AS me, u.ai_credit AS credit, u.writer, (SELECT coalesce(jsonb_object_agg(f.category, f.n), '{}') FROM (SELECT category, count(*)::int AS n FROM flags WHERE user_id = u.id AND created_at > now() - interval '30 days' GROUP BY category) f) AS stopped, ${SPENT} FROM users u LEFT JOIN ai_calls c ON c.user_id = u.id GROUP BY u.id ORDER BY u.id <> $1, u.created_at`, [ownerId]),
     db.query(`SELECT ${SPENT}, coalesce(sum(c.cost) FILTER (WHERE c.user_id IS NULL), 0)::int AS gone, coalesce(sum(c.cost) FILTER (WHERE c.created_at > now() - interval '30 days'), 0)::int AS month FROM ai_calls c`),
     db.query('SELECT id, hint, expires_at AS "expiresAt" FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY created_at DESC')]);
   return { people: people.rows, total: total.rows[0]!, invites: invites.rows };
@@ -93,6 +93,22 @@ export const holdCredit = (db: Db, userId: string, kind: string, model: string, 
 });
 export const settleCredit = (db: Db, id: string, input: number, output: number, cost: number) => db.query('UPDATE ai_calls SET open = false, input_tokens = $2, output_tokens = $3, cost = $4 WHERE id = $1', [id, input, output, cost]);
 export const closeCredit = (db: Db, id: string) => db.query('UPDATE ai_calls SET open = false WHERE id = $1', [id]);
+
+/** Remembers that something was stopped, not what it said. A topic that stays the same is counted once a day. Rows go after 90 days. */
+export const addFlag = (db: Db, userId: string, source: string, category: string, by: string) => db.tx(async q => {
+  await q.query("DELETE FROM flags WHERE created_at < now() - interval '90 days'");
+  await q.query("INSERT INTO flags (user_id, source, category, found_by) SELECT $1, $2, $3, $4 WHERE $2 = 'chat' OR NOT EXISTS (SELECT 1 FROM flags WHERE user_id = $1 AND source = $2 AND category = $3 AND created_at > now() - interval '1 day')", [userId, source, category, by]);
+});
+export const stoppedToday = async (db: Db, userId: string) => (await db.query("SELECT count(*)::int AS n FROM flags WHERE user_id = $1 AND source = 'chat' AND created_at > now() - interval '1 day'", [userId])).rows[0]!.n as number;
+
+/** Keeps a problem the app hit in someone's browser. Only the newest 200 are kept, for 30 days. */
+export const addError = (db: Db, userId: string, at: string, message: string, agent: string) => db.tx(async q => {
+  await q.query('INSERT INTO app_errors (user_id, at, message, agent) VALUES ($1, $2, $3, $4)', [userId, at, message, agent]);
+  await q.query("DELETE FROM app_errors WHERE created_at < now() - interval '30 days' OR id <= (SELECT max(id) - 200 FROM app_errors)");
+});
+export const listErrors = async (db: Db) =>
+  (await db.query('SELECT e.id::text AS id, e.at, e.message, e.agent, e.created_at AS "createdAt", u.username FROM app_errors e LEFT JOIN users u ON u.id = e.user_id ORDER BY e.id DESC LIMIT 50')).rows;
+export const clearErrors = (db: Db) => db.query('DELETE FROM app_errors');
 
 /** The last messages, oldest first. */
 export const listChat = async (db: Queryable, userId: string, n: number) =>

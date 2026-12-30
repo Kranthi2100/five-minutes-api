@@ -56,12 +56,25 @@ Set `ANTHROPIC_API_KEY` and the server writes issues and answers the chat itself
 - Everyone gets $5 of AI in total, stored in `users.ai_credit` in millionths of a dollar. The server sets aside the highest possible price before each call and corrects it afterwards, so nobody can go over.
 - The person who owns the key pays. With 20 people the most it can cost is $100. Set a monthly limit in the Claude Console as well.
 - There is no scheduler. Issues that are due are written when their reader opens the app.
-- The owner sees how much each person has used and the total, never what they asked.
+- The owner sees how much each person has used, how many messages were stopped and of what kind, never what they asked.
 - Topics, goal, notes, feedback, chat messages and lesson titles are sent to Anthropic. Passwords and the key never reach the browser or the model.
+
+### Safety checks
+
+Nothing reaches the writing AI before it is checked. This holds for chat messages and for the topics, goals and notes an issue is written from.
+
+1. **Word list** (`WORDS` in `src/safety.ts`): free and instant. It stops a message that asks for help to do something and names it, such as "how do I" + "build" + "pipe bomb". Single words are not stopped, so lessons on history, health and news still work. Edit the list there; `test/safety.test.ts` holds what must and must not match.
+2. **AI check**: Claude Haiku 5.5 sorts everything else as ok, stop or care, in any language, with the last four messages for context. If the check fails, nothing is sent.
+3. **Rules in the prompt** (`RULES`), in the chat and in issue writing.
+4. **Second check** (`REPLY`): the same small model reads every chat answer and every new issue before it is shown or saved. What fails is not kept, and does not count against the reader. The server log notes only the kind.
+
+A message that suggests someone may hurt themselves gets a kind answer and a helpline, and is never counted or shown to the owner. Three stopped chat messages in 24 hours pause the chat for that person. The `flags` table keeps the kind and time for 90 days, never the words, and the owner sees the counts under People and AI use.
+
+No filter catches everything. The word list only knows English, and issues sent by a person's own AI are not checked. Before relying on it, run `npm run safety`: it sends sample messages to the real AI check and prints which ones it got wrong. It needs `ANTHROPIC_API_KEY` and costs well under a cent.
 
 ## Starter magazines
 
-`POST /v1/starter` adds three magazines with ready issues that need no AI: Five Minutes (how the app works), Science Shorts and Good Habits. The app calls it once after sign-up. Calling it again adds only what is missing. Some other magazines in the list also come with ready issues when someone subscribes. The words are in `src/starter.ts`.
+`POST /v1/starter` adds two magazines with a ready issue each, which need no AI: Good Habits (three tiny cards) and Five Minutes (how the app works). The app calls it once after sign-up. Calling it again adds only what is missing. Some other magazines in the list also come with ready issues when someone subscribes. The words are in `src/starter.ts`.
 
 ## How an AI connects
 

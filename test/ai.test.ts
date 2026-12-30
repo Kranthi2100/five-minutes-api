@@ -9,7 +9,7 @@ import { start } from './helper.ts';
 
 const KEY = 'test-key-never-real';
 type Answer = { status?: number; stop?: string; content?: unknown[]; usage?: object; wait?: number };
-let s: Awaited<ReturnType<typeof start>>, fake: Server, asked: any[] = [], answers: Answer[] = [], boss: string;
+let s: Awaited<ReturnType<typeof start>>, fake: Server, asked: any[] = [], checks: any[] = [], verdicts: Answer[] = [], seconds: any[] = [], held: Answer[] = [], answers: Answer[] = [], boss: string;
 const lesson = (x = {}) => ({ kind: 'lesson', title: 'Why bread rises', minutes: 2, body: 'Yeast makes gas.', quote: '', code: '', takeaways: [], question: '', answer: '', sections: [], ...x });
 const says = (v: unknown): Answer => ({ content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v) }] });
 const uses = (name: string, input: unknown): Answer => ({ stop: 'tool_use', content: [{ type: 'tool_use', id: `t${asked.length}`, name, input }] });
@@ -17,8 +17,10 @@ const log = console.error;
 before(async () => {
   console.error = () => {};
   fake = createServer((req, res) => { let b = ''; req.on('data', c => b += c); req.on('end', () => {
-    asked.push({ key: req.headers.authorization, body: JSON.parse(b) });
-    const a = answers.shift() ?? { status: 500 };
+    const body = JSON.parse(b), check = !!body.output_config?.format?.schema?.properties?.verdict;
+    const second = check && 'answer' in JSON.parse(body.messages[0].content);
+    (second ? seconds : check ? checks : asked).push({ key: req.headers.authorization, body });
+    const a = check ? { usage: { input_tokens: 0, output_tokens: 0 }, ...((second ? held : verdicts).shift() ?? says({ verdict: 'ok', kind: 'none' })) } : answers.shift() ?? { status: 500 };
     setTimeout(() => { res.writeHead(a.status ?? 200, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.status ? { type: 'error', error: { type: 'x', message: 'x' } } : { id: 'm', type: 'message', role: 'assistant', model: 'x', content: a.content ?? [], stop_reason: a.stop ?? 'end_turn', usage: { input_tokens: 5000, output_tokens: 2000, ...a.usage } })); }, a.wait ?? 0);
   }); });
   await new Promise<void>(r => fake.listen(0, '127.0.0.1', r));
@@ -26,7 +28,7 @@ before(async () => {
   boss = await s.join('boss');
 });
 after(async () => { console.error = log; await s.stop(); fake.closeAllConnections(); fake.close(); });
-beforeEach(() => { asked = []; answers = []; });
+beforeEach(() => { asked = []; answers = []; checks = []; verdicts = []; seconds = []; held = []; });
 const lib = async (cookie: string) => (await s.call('GET', '/v1/library', { cookie })).body;
 let n = 0, first = '';
 const reader = async (count = 1) => {

@@ -9,10 +9,10 @@ const tip = (title: string, body: string) => card('Start here', title, { body })
 
 /** The first issue of a new library: how the app works, one tiny card at a time. No AI is needed. */
 export const GUIDE = { title: 'How Five Minutes works', length: 'bites', art: 2, lessons: [
-  tip('Your own magazine', 'You pick the topics. AI writes the lessons. You read for about five minutes.'),
+  tip('What this is', 'Small magazines about things you want to learn. AI writes them. You read one in about five minutes.'),
   tip('Turn the page', 'Tap the right side to go on and the left side to go back. Or swipe.'),
-  tip('Change the look', 'Tap Aa while you read. Try another style, page turn or text size.'),
-  tip('Choose your topics', 'Open Studio and tap Five Minutes. Add what you want to learn and pick the days.'),
+  tip('Make your own', 'On Today, tap the +. Type anything you are curious about, and it becomes a magazine.'),
+  tip('Change anything', 'Tap Edit on a cover to change its topics, its look or its days.'),
   tip('Ask for a lesson', 'Open Studio, then Ask your AI. Ask about anything, or say what was too hard.'),
   card('Start here', 'Not for you?', { kind: 'question', question: 'How do you stop a magazine?', answer: 'Open it in Studio and tap Unsubscribe. The issues you have stay.' }),
 ] };
@@ -23,7 +23,9 @@ const read = (topic: string, title: string, body: string, quote: string, takeawa
 const ask = (topic: string, title: string, question: string, answer: string) => card(topic, title, { kind: 'question', question, answer });
 const word = (title: string, body: string) => ({ title, length: 'bites', lessons: [card('Words', title, { kind: 'word', body })] });
 
-/** Two magazines set up differently, with a few issues already written, newest first. Their settings match the ones in the app's own list. */
+/** The magazine a new library opens on: three cards with very few words. */
+const FIRST = 'good-habits';
+/** Magazines with several issues already written, newest first. Their settings match the ones in the app's own list. */
 export const READY: Ready[] = [
   { catalog: 'science-shorts', name: 'Science Shorts',
     settings: { template: 'journal', font: 'serif', cover: 'framed', voice: 'eli5', turn: 'curl', inks: 3, days: [1, 3, 5], recap: false, categories: [{ name: 'Science', goal: 'Explain something people see or use every day', count: 2 }] },
@@ -36,6 +38,10 @@ export const READY: Ready[] = [
     settings: { template: 'cards', font: 'grotesk', cover: 'full', voice: 'mentor', turn: 'flipboard', length: 'bites', inks: 1, days: [0, 1, 2, 3, 4, 5, 6], recap: false, categories: [
       { name: 'Habits', goal: 'One small, practical habit for daily life', count: 1 }, { name: 'Focus', goal: 'One simple way to concentrate better', count: 1 }, { name: 'Money', goal: 'One plain idea about everyday money', count: 1 }] },
     issues: [
+      { title: 'Three tiny habits', length: 'bites', art: 0, lessons: [
+        card('Habits', 'Start with two minutes', { body: 'One page. One stretch. Tomorrow will be easier.' }),
+        ask('Focus', 'Phone', 'Phone keeps calling you?', 'Leave it in another room.'),
+        card('Money', 'Save first', { body: 'On payday, move a little to savings. Then spend the rest.' })] },
       { title: 'Three small wins', length: 'bites', art: 1, lessons: [
         card('Habits', 'Make it two minutes', { body: 'Start a new habit so small that you cannot say no. One page. One stretch. It can grow later.' }),
         ask('Focus', 'Phone', 'What is the easiest way to check your phone less?', 'Leave it in another room. Distance works better than willpower.'),
@@ -71,7 +77,7 @@ const issuesOf = (catalog: string) => READY.find(r => r.catalog === catalog)?.is
 export const everyIssue: Issue[] = [GUIDE, ...READY.flatMap(r => r.issues), ...Object.values(MORE).flat()];
 const hashOf = (lessons: Lesson[]) => sha256(JSON.stringify(lessons));
 /** Marks the issues that came with the app, so restoring a backup into a new library can put the person's own ones in their place. */
-export const readyHashes = everyIssue.map(x => hashOf(x.lessons));
+export const readyHashes = [...everyIssue.map(x => hashOf(x.lessons)), 'aa7a33fbbb0d0e91a6947e51a26142ff8a528a6da3257ebee7151059cda210cc' /* the first guide */];
 
 /** Puts ready issues in a magazine: the first one today, the others on the days before. One that is already there is left alone. */
 async function place(q: Queryable, userId: string, m: { id: string; inks: number }, list: Issue[], after = 0) {
@@ -95,21 +101,22 @@ export const fillNew = (db: Db, userId: string, id: string) => db.tx(async q => 
   if (m && list.length && !(await q.query('SELECT 1 FROM issues WHERE magazine_id = $1 LIMIT 1', [id])).rows.length) await place(q, userId, { id, inks: m.settings.inks }, list);
 });
 
-/** Adds whichever of the three default magazines are missing. Doing it twice changes nothing. */
+/** Adds whichever of the two default magazines are missing, with one issue each. Doing it twice changes nothing. */
 export const addStarter = (db: Db, userId: string) => db.tx(async q => {
   await lockUser(q, userId);
   const all = await listMagazines(q, userId), usual = await getUsual(q, userId);
   const own = all.find(m => m.active && !m.catalog) ?? all.find(m => !m.catalog) ?? all[0]!;
-  let active = all.filter(m => m.active).length, total = all.length;
-  for (const [i, r] of READY.entries()) {
-    const old = all.find(m => m.catalog === r.catalog);
-    if (!old?.active && ++active > MAX_ACTIVE) throw new HttpError(409, 'too_many', `You can have up to ${MAX_ACTIVE} magazines at once. Unsubscribe from one first.`);
-    if (!old && ++total > 50) throw new HttpError(409, 'too_many', 'You can have up to 50 magazines, counting the ones you stopped');
-    if (old && !old.active) await q.query('UPDATE magazines SET active = true WHERE id = $1', [old.id]);
-    const id = old?.id ?? (await q.query("INSERT INTO magazines (user_id, name, catalog, settings, created_at) VALUES ($1, $2, $3, $4::jsonb, now() + $5 * interval '1 millisecond') RETURNING id",
-      [userId, r.name, r.catalog, JSON.stringify(ownOnly({ ...defaults, ...usual, time: own.settings.time, ...r.settings }, usual)), i + 1])).rows[0]!.id as string;
-    await place(q, userId, { id, inks: old?.settings.inks ?? r.settings.inks! }, r.issues, i + 1);
-  }
-  // The guide is the newest, so it is the first cover people see.
-  return { guide: (await place(q, userId, { id: own.id, inks: own.settings.inks }, [GUIDE]))[0]! };
+  const active = all.filter(m => m.active).length;
+  const r = READY.find(x => x.catalog === FIRST)!;
+  const old = all.find(m => m.catalog === r.catalog);
+  if (!old?.active && active >= MAX_ACTIVE) throw new HttpError(409, 'too_many', `You can have up to ${MAX_ACTIVE} magazines at once. Unsubscribe from one first.`);
+  if (!old && all.length >= 50) throw new HttpError(409, 'too_many', 'You can have up to 50 magazines, counting the ones you stopped');
+  if (old && !old.active) await q.query('UPDATE magazines SET active = true WHERE id = $1', [old.id]);
+  const id = old?.id ?? (await q.query("INSERT INTO magazines (user_id, name, catalog, settings, created_at) VALUES ($1, $2, $3, $4::jsonb, now() + interval '1 millisecond') RETURNING id",
+    [userId, r.name, r.catalog, JSON.stringify(ownOnly({ ...defaults, ...usual, time: own.settings.time, ...r.settings }, usual))])).rows[0]!.id as string;
+
+  // Someone who has an older guide keeps that one.
+  const guide = (await q.query('SELECT id FROM issues WHERE user_id = $1 AND title = $2 LIMIT 1', [userId, GUIDE.title])).rows[0]?.id ?? (await place(q, userId, { id: own.id, inks: own.settings.inks }, [GUIDE], 1))[0]!;
+  // The short one is the newest, so it is the first cover people see.
+  return { first: (await place(q, userId, { id, inks: old?.settings.inks ?? r.settings.inks! }, r.issues.slice(0, 1)))[0]!, guide };
 });
