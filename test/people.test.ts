@@ -22,8 +22,8 @@ test('an invite opens one private account, once', async () => {
   assert.equal(me.owner, false);
   for (const [m, p] of [['GET', '/v1/people'], ['POST', '/v1/invites'], ['DELETE', '/v1/people/00000000-0000-0000-0000-000000000000']] as const) assert.equal((await s.call(m, p, { cookie: guest })).status, 403);
   const { people, invites } = (await s.call('GET', '/v1/people', { cookie: boss })).body;
-  assert.deepEqual([people.length, people[0].username, invites.length], [1, me.username, 0]);
-  assert.equal((await s.call('DELETE', `/v1/people/${people[0].id}`, { cookie: boss })).status, 204);
+  assert.deepEqual([people.length, people[0].me, people[1].username, invites.length], [2, true, me.username, 0]);
+  assert.equal((await s.call('DELETE', `/v1/people/${people[1].id}`, { cookie: boss })).status, 204);
   assert.equal((await s.call('GET', '/v1/me', { cookie: guest })).status, 401);
   const own = (await s.db.query("SELECT id FROM users WHERE username = 'boss'")).rows[0]!.id;
   assert.equal((await s.call('DELETE', `/v1/people/${own}`, { cookie: boss })).status, 404, 'the owner cannot be removed');

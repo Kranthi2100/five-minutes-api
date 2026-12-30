@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createAi } from './ai.ts';
 import { exportLibrary, importLibrary } from './backup.ts';
 import type { Config } from './config.ts';
 import type { Db } from './db.ts';
@@ -29,7 +30,7 @@ type Reply = { status?: number; body?: unknown };
 type User = { id: string; username: string; owner: boolean };
 
 export function createApp(db: Db, cfg: Config) {
-  const limit = limiter(), serveFile = site(cfg.webDir), needsCode = cfg.signups === 'first' && !!cfg.setupCode;
+  const ai = createAi(db, cfg), limit = limiter(), serveFile = site(cfg.webDir), needsCode = cfg.signups === 'first' && !!cfg.setupCode;
   // The __Host- prefix makes browsers refuse the cookie unless it is https-only and tied to this exact host.
   const cookieName = cfg.secure ? '__Host-fm_session' : 'fm_session';
   const setCookie = (res: ServerResponse, value: string, age: number) =>
@@ -81,7 +82,7 @@ export function createApp(db: Db, cfg: Config) {
     const { username, password, code } = await credentials(c, 12);
     if (cfg.signups === 'first' && await store.hasOwner(db)) { if (!await store.inviteWorks(db, code)) throw new HttpError(403, 'signups_closed', 'You need an invite that has not been used or expired'); }
     else if (needsCode && !sameSecret(code, cfg.setupCode)) throw new HttpError(403, 'wrong_code', 'That setup code is not right');
-    await begin(c, await store.signUp(db, username, password, cfg.signups, code));
+    await begin(c, await store.signUp(db, username, password, cfg.signups, code, cfg.admin));
     return { status: 201, body: { username } };
   });
   add('POST', '/v1/session', async c => {
@@ -102,7 +103,18 @@ export function createApp(db: Db, cfg: Config) {
   web('POST', '/v1/restore', async (c, u) => { limit(`restore:${u.id}`, 10, 3600); return { body: await importLibrary(db, u.id, await c.body(MAX_BACKUP)) }; });
 
   const done = { status: 204 };
-  web('GET', '/v1/library', async (_, u) => ({ body: await store.library(db, u.id) }));
+  web('GET', '/v1/library', async (_, u) => { const [all, use] = await Promise.all([store.library(db, u.id), store.aiUse(db, u.id)]); 
+    // What the app's AI should write now. Someone's own AI finds out from the brief instead.
+    const due = ai.on && use.writer === 'app' ? (await store.brief(db, u.id)).due.map(d => ({ name: d.name, topics: [...new Set(d.lessons.map(l => l.category))] })) : [];
+    return { body: { ...all, ai: { ...use, on: ai.on, due } } };
+  });
+  /** The app's own AI. Its key never leaves the server, and every call is paid from the person's credit. */
+  const paid = (id: string) => { limit(`ai:${id}`, 60, 3600); if (!ai.on) throw new HttpError(503, 'ai_off', 'The app’s AI is not set up on this server'); };
+  web('PUT', '/v1/writer', async (c, u) => { await store.saveWriter(db, u.id, oneOf(object(await c.body(), 'body', ['writer']).writer, 'writer', ['app', 'own'])); return done; });
+  web('POST', '/v1/write', async (_, u) => { paid(u.id); return { body: await ai.writeNext(u.id) }; });
+  web('GET', '/v1/chat', async (_, u) => ({ body: await store.listChat(db, u.id, 60) }));
+  web('POST', '/v1/chat', async (c, u) => { paid(u.id); return { body: await ai.chat(u.id, text(object(await c.body(), 'body', ['text']).text, 'text', 1000)) }; });
+  web('DELETE', '/v1/chat', async (_, u) => { await store.clearChat(db, u.id); return done; });
   web('PUT', '/v1/profile', async (c, u) => { await store.saveProfile(db, u.id, profile(await c.body())); return done; });
   web('PUT', '/v1/usual', async (c, u) => { const b = usual(await c.body()); await store.saveUsual(db, u.id, b.usual, b.everywhere); return done; });
   web('POST', '/v1/magazines', async (c, u) => ({ status: 201, body: await store.addMagazine(db, u.id, magazine(await c.body())) }));
@@ -113,7 +125,10 @@ export function createApp(db: Db, cfg: Config) {
     limit(`mint:${u.id}`, 20, 3600);
     const b = object(await c.body(), 'body', ['name', 'days']);
     const days = Number(oneOf(String(b.days), 'days', ['30', '90', '365']));
-    return { status: 201, body: await store.createToken(db, u.id, text(b.name, 'name', 60), days) };
+    const made = await store.createToken(db, u.id, text(b.name, 'name', 60), days);
+    // Whoever connects their own AI wants it to do the writing. They can switch back in Studio.
+    await store.saveWriter(db, u.id, 'own');
+    return { status: 201, body: made };
   });
   web('DELETE', '/v1/tokens/:id', async (c, u) => { await store.revokeToken(db, u.id, uuid(c.params[0]!)); return { status: 204 }; });
 
@@ -136,7 +151,8 @@ export function createApp(db: Db, cfg: Config) {
     const input = issue(await c.body()), { timezone } = await store.getProfile(db, t.userId);
     if (input.date > store.dayIn(timezone, 1)) throw new HttpError(422, 'invalid', 'date can be at most one day ahead');
     const out = await store.pushIssue(db, t, input);
-    return { status: out.created ? 201 : 200, body: out };
+    const { id: _, ...told } = out;
+    return { status: out.created ? 201 : 200, body: told };
   });
   agent('POST', '/v1/agent/plan', async (c, t) => {
     const p = plan(await c.body(), false), { timezone } = await store.getProfile(db, t.userId);

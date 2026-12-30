@@ -14,11 +14,13 @@ export const dayIn = (timeZone: string, plusDays = 0) =>
 /** While sign-ups are closed, an unused invite from the owner still opens one account. */
 const openInvite = 'code_hash = $1 AND used_at IS NULL AND expires_at > now()';
 export const inviteWorks = async (db: Db, code: string) => (await db.query(`SELECT 1 FROM invites WHERE ${openInvite}`, [sha256(code)])).rows.length > 0;
-export async function signUp(db: Db, username: string, password: string, mode: 'first' | 'open', invite = '') {
+export async function signUp(db: Db, username: string, password: string, mode: 'first' | 'open', invite = '', admin = '') {
   const hash = await hashPassword(password);
   return db.tx(async q => {
     await q.query('LOCK TABLE users IN EXCLUSIVE MODE');
     const people = (await q.query('SELECT count(*)::int AS n FROM users')).rows[0]!.n as number;
+    // The admin's name is never free to take, or an invited person could become the admin at the next start.
+    if (people && username === admin) throw new HttpError(409, 'taken', 'That username is taken');
     if (mode === 'first' && people) {
       if (people >= MAX_PEOPLE) throw new HttpError(403, 'full', 'This server has no room for more people');
       if (!(await q.query(`UPDATE invites SET used_at = now() WHERE ${openInvite} RETURNING id`, [sha256(invite)])).rows.length) throw new HttpError(403, 'signups_closed', 'You need an invite that has not been used or expired');
@@ -45,15 +47,25 @@ export async function sessionUser(db: Db, id: string) {
   const { rows } = await db.query('SELECT u.id, u.username, u.owner FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1 AND s.expires_at > now()', [sha256(id)]);
   return rows[0] as { id: string; username: string; owner: boolean } | undefined;
 }
+/** Makes one existing account the only admin. Does nothing if nobody has that name. */
+export const nameAdmin = (db: Db, username: string) => db.tx(async q => {
+  await q.query('LOCK TABLE users IN EXCLUSIVE MODE');
+  if (!(await q.query('SELECT 1 FROM users WHERE username = $1', [username])).rows.length) return false;
+  await q.query('UPDATE users SET owner = (username = $1) WHERE owner <> (username = $1)', [username]);
+  return true;
+});
 export const hasOwner = async (db: Db) => (await db.query('SELECT 1 FROM users LIMIT 1')).rows.length > 0;
 
 /* People. Only the owner reaches these. */
 const MAX_PEOPLE = 20, INVITE_DAYS = 7;
+const SPENT = `coalesce(sum(c.cost), 0)::int AS used, count(c.id) FILTER (WHERE c.kind = 'issue' AND c.output_tokens > 0)::int AS issues, count(c.id) FILTER (WHERE c.kind = 'chat' AND c.output_tokens > 0)::int AS chats`;
+/** Who is here and what the app's AI has cost for each of them. Never what they read or asked. */
 export async function listPeople(db: Db, ownerId: string) {
-  const [people, invites] = await Promise.all([
-    db.query('SELECT id, username, created_at AS "joinedAt" FROM users WHERE id <> $1 ORDER BY created_at', [ownerId]),
+  const [people, total, invites] = await Promise.all([
+    db.query(`SELECT u.id, u.username, u.created_at AS "joinedAt", u.id = $1 AS me, u.ai_credit AS credit, u.writer, ${SPENT} FROM users u LEFT JOIN ai_calls c ON c.user_id = u.id GROUP BY u.id ORDER BY u.id <> $1, u.created_at`, [ownerId]),
+    db.query(`SELECT ${SPENT}, coalesce(sum(c.cost) FILTER (WHERE c.user_id IS NULL), 0)::int AS gone, coalesce(sum(c.cost) FILTER (WHERE c.created_at > now() - interval '30 days'), 0)::int AS month FROM ai_calls c`),
     db.query('SELECT id, hint, expires_at AS "expiresAt" FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY created_at DESC')]);
-  return { people: people.rows, invites: invites.rows };
+  return { people: people.rows, total: total.rows[0]!, invites: invites.rows };
 }
 export const createInvite = (db: Db, ownerId: string) => db.tx(async q => {
   await lockUser(q, ownerId);
@@ -66,6 +78,32 @@ export const createInvite = (db: Db, ownerId: string) => db.tx(async q => {
 export const cancelInvite = async (db: Db, id: string) => { one(await db.query('DELETE FROM invites WHERE id = $1 AND used_at IS NULL RETURNING id', [id])); };
 /** Removes a person with their whole library. The owner cannot be removed. */
 export const removePerson = async (db: Db, id: string) => { one(await db.query('DELETE FROM users WHERE id = $1 AND NOT owner RETURNING id', [id])); };
+
+/* The app's own AI: its credit, its calls and the chat */
+export const aiUse = async (db: Queryable, userId: string) =>
+  (await db.query('SELECT u.writer, u.ai_credit AS credit, coalesce((SELECT sum(cost) FROM ai_calls WHERE user_id = u.id), 0)::int AS used FROM users u WHERE u.id = $1', [userId])).rows[0] as { writer: 'app' | 'own'; credit: number; used: number };
+export const saveWriter = (db: Queryable, userId: string, writer: string) => db.query('UPDATE users SET writer = $2 WHERE id = $1', [userId, writer]);
+/** Sets aside the most a call could cost. One call at a time for each person, so credit cannot be spent twice. */
+export const holdCredit = (db: Db, userId: string, kind: string, model: string, most: number) => db.tx(async q => {
+  await lockUser(q, userId);
+  if ((await q.query("SELECT 1 FROM ai_calls WHERE user_id = $1 AND open AND created_at > now() - interval '5 minutes'", [userId])).rows.length) throw new HttpError(409, 'ai_working', 'The AI is still working on your last request');
+  const { credit, used } = await aiUse(q, userId);
+  if (used + most > credit) throw new HttpError(402, 'no_credit', 'Your included AI credit is used up. You can connect your own AI in Studio.');
+  return (await q.query('INSERT INTO ai_calls (user_id, kind, model, cost) VALUES ($1, $2, $3, $4) RETURNING id', [userId, kind, model, most])).rows[0]!.id as string;
+});
+export const settleCredit = (db: Db, id: string, input: number, output: number, cost: number) => db.query('UPDATE ai_calls SET open = false, input_tokens = $2, output_tokens = $3, cost = $4 WHERE id = $1', [id, input, output, cost]);
+export const closeCredit = (db: Db, id: string) => db.query('UPDATE ai_calls SET open = false WHERE id = $1', [id]);
+
+/** The last messages, oldest first. */
+export const listChat = async (db: Queryable, userId: string, n: number) =>
+  (await db.query('SELECT id::text AS id, role, text, did FROM chat WHERE user_id = $1 ORDER BY chat.id DESC LIMIT $2', [userId, n])).rows.reverse();
+export const addChat = (db: Db, userId: string, asked: string, reply: string, did: unknown[]) => db.tx(async q => {
+  await q.query("INSERT INTO chat (user_id, role, text) VALUES ($1, 'user', $2)", [userId, asked]);
+  const { rows } = await q.query("INSERT INTO chat (user_id, role, text, did) VALUES ($1, 'assistant', $2, $3::jsonb) RETURNING id::text AS id, role, text, did", [userId, reply, JSON.stringify(did)]);
+  await q.query('DELETE FROM chat WHERE user_id = $1 AND id <= (SELECT max(id) FROM chat WHERE user_id = $1) AND id NOT IN (SELECT id FROM chat WHERE user_id = $1 ORDER BY id DESC LIMIT 200)', [userId]);
+  return rows[0]!;
+});
+export const clearChat = (db: Db, userId: string) => db.query('DELETE FROM chat WHERE user_id = $1', [userId]);
 
 /* Tokens for the AI writer */
 export async function createToken(db: Db, userId: string, name: string, days: number) {
@@ -192,14 +230,14 @@ export const saveIssue = async (db: Db, userId: string, id: string, saved: boole
 export const saveFeedback = async (db: Db, userId: string, id: string, f: { feel: string; text: string }) => { one(await db.query('UPDATE issues SET feel = $3, feedback = $4 WHERE user_id = $1 AND id = $2 RETURNING id', [userId, id, f.feel, f.text])); };
 
 /** Always adds, never overwrites. Sending the same content for the same date again returns the first copy. */
-export function pushIssue(db: Db, owner: { id: string; userId: string }, input: IssueInput) {
+export function pushIssue(db: Db, owner: { id: string | null; userId: string }, input: IssueInput) {
   const { date } = input, u = owner.userId, hash = sha256(JSON.stringify(input.lessons));
   return db.tx(async q => {
     await lockUser(q, u);
     const all = await listMagazines(q, u), mag = input.magazine ? all.find(m => m.id === input.magazine) : all[0];
     if (!mag) throw new HttpError(404, 'no_magazine', 'That magazine does not exist. Use an id from the brief.');
-    const old = (await q.query('SELECT number, draft FROM issues WHERE magazine_id = $1 AND date = $2 AND content_hash = $3', [mag.id, date, hash])).rows[0];
-    if (old) return { created: false, magazine: mag.name, date, number: old.number as number, draft: old.draft as boolean };
+    const old = (await q.query('SELECT id, number, draft FROM issues WHERE magazine_id = $1 AND date = $2 AND content_hash = $3', [mag.id, date, hash])).rows[0];
+    if (old) return { id: old.id as string, created: false, magazine: mag.name, date, number: old.number as number, draft: old.draft as boolean };
     if ((await q.query("SELECT count(*)::int AS n FROM issues WHERE user_id = $1 AND created_at > now() - interval '1 day'", [u])).rows[0]!.n >= 200) throw new HttpError(429, 'too_many', 'That is 200 issues in one day. Send the rest tomorrow.');
     const plan = (await q.query(`SELECT id, data, date::text AS date FROM plans WHERE user_id = $1 AND magazine_id = $2 AND status = 'planned' AND ${input.plan ? 'id = $3::uuid' : 'date = $3::date'} ORDER BY created_at LIMIT 1`, [u, mag.id, input.plan ?? date])).rows[0];
     const number = input.number ?? (await q.query('SELECT coalesce(max(number), 0) + 1 AS n FROM issues WHERE magazine_id = $1', [mag.id])).rows[0]!.n as number;
@@ -218,7 +256,7 @@ export function pushIssue(db: Db, owner: { id: string; userId: string }, input: 
         [rows[0].id, i, l.kind, l.topic, l.title, l.minutes, l.body, l.quote, l.code, l.question, l.answer, JSON.stringify(l.takeaways), JSON.stringify(l.sections)]);
     if (plan && left.length) await q.query('UPDATE plans SET data = $2::jsonb WHERE id = $1', [plan.id, JSON.stringify({ ...data, lessons: left })]);
     else if (plan) await q.query("UPDATE plans SET status = 'done' WHERE id = $1", [plan.id]);
-    return { created: true, magazine: mag.name, date, number, draft: mag.settings.review };
+    return { id: rows[0].id as string, created: true, magazine: mag.name, date, number, draft: mag.settings.review };
   });
 }
 
@@ -232,6 +270,14 @@ export const addPlan = (db: Db, userId: string, p: PlanInput) => db.tx(async q =
   await ownMagazine(q, userId, p.magazine);
   if ((await q.query("SELECT count(*)::int AS n FROM plans WHERE user_id = $1 AND status <> 'done'", [userId])).rows[0]!.n >= 200) throw new HttpError(409, 'too_many', 'The plan is full. Remove something first.');
   return (await q.query('INSERT INTO plans (user_id, magazine_id, date, status, by_owner, data) VALUES ($1, $2, $3, $4, true, $5::jsonb) RETURNING id', [userId, p.magazine, p.date, p.skipped ? 'skipped' : 'planned', JSON.stringify(p.data)])).rows[0]!;
+});
+/** Used by the chat, when the reader asks for a day to change. It counts as their own plan. */
+export const replacePlan = (db: Db, userId: string, p: PlanInput) => db.tx(async q => {
+  await lockUser(q, userId);
+  await ownMagazine(q, userId, p.magazine);
+  await q.query("DELETE FROM plans WHERE user_id = $1 AND magazine_id = $2 AND date = $3 AND status <> 'done'", [userId, p.magazine, p.date]);
+  if ((await q.query("SELECT count(*)::int AS n FROM plans WHERE user_id = $1 AND status <> 'done'", [userId])).rows[0]!.n >= 200) throw new HttpError(409, 'too_many', 'The plan is full. Remove something first.');
+  return (await q.query('INSERT INTO plans (user_id, magazine_id, date, by_owner, data) VALUES ($1, $2, $3, true, $4::jsonb) RETURNING id', [userId, p.magazine, p.date, JSON.stringify(p.data)])).rows[0]!.id as string;
 });
 export async function savePlan(db: Db, userId: string, id: string, p: PlanInput) {
   await ownMagazine(db, userId, p.magazine);

@@ -3,6 +3,10 @@ import { readFileSync } from 'node:fs';
 export type Config = {
   appOrigin: string; secure: boolean; host: string; port: number;
   signups: 'first' | 'open'; setupCode: string; ipHeader: string; webDir: string;
+  /** The username of the only person who can invite others and see what the AI costs. */
+  admin: string;
+  /** Turns on the app's own AI. Kept on the server and never sent to a browser. */
+  aiKey: string; aiUrl: string;
 };
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -17,6 +21,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   return {
     appOrigin: url.origin, secure: url.protocol === 'https:', host: env.HOST || '127.0.0.1',
     port: Number(env.PORT || 8787), signups, setupCode, ipHeader: (env.CLIENT_IP_HEADER || '').toLowerCase(), webDir: env.WEB_DIR || '',
+    admin: (env.ADMIN_USERNAME || '').trim().toLowerCase(), aiKey: (env.ANTHROPIC_API_KEY || '').trim(), aiUrl: env.ANTHROPIC_BASE_URL || '',
   };
 }
 

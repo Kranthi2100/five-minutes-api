@@ -1,6 +1,6 @@
 # five-minutes-api
 
-Backend for Five Minutes, a daily learning magazine that your AI assistant writes for you. Node and Postgres, with one runtime dependency (`pg`).
+Backend for Five Minutes, a daily learning magazine that your AI assistant writes for you. Node and Postgres, with two runtime dependencies: `pg` and Anthropic's official library.
 
 ## Run it locally
 
@@ -43,11 +43,21 @@ The free service sleeps after 15 minutes without visitors and takes about a minu
 
 Once it works, open Supabase > Database settings, allow only that outgoing address under Network Restrictions (IPv4 and IPv6), and turn on Enforce SSL. The database then refuses everyone else, even with the right password. Look at the data by signing in to the Supabase dashboard. From then on `npm run connect` is refused from your own computer unless you allow its address for a while.
 
-Online, the first account can only be created with `SETUP_CODE`, and it becomes the owner. After that, people join only with an invite link the owner makes under Account, People. Everyone gets a separate library.
+Online, the first account can only be created with `SETUP_CODE`, and it becomes the owner. After that, people join only with an invite link the owner makes under Account, People and AI use. Set `ADMIN_USERNAME` to choose which existing account is the owner. Everyone gets a separate library.
 
 ## What it stores
 
 A library has magazines, each with its own look, length, categories and schedule. Settings most people want everywhere (style, page turn, length, voice, text size, level, language) are stored once per person as their usual settings, and a magazine stores only the ones it changes. A magazine can also stop following them (`follow: false`) and keep its own copy. A topic can have its own voice, layout, level, language and extras; anything it leaves out follows its magazine. Magazines have issues, issues have lessons. Plans hold what a coming day should cover, and requests hold what the reader asked the AI for.
+
+## The built-in AI
+
+Set `ANTHROPIC_API_KEY` and the server writes issues and answers the chat itself, with Claude Haiku 5.5. Without the key, people connect their own AI as described below. Each person can choose either one under Studio, AI writer.
+
+- Everyone gets $5 of AI in total, stored in `users.ai_credit` in millionths of a dollar. The server sets aside the highest possible price before each call and corrects it afterwards, so nobody can go over.
+- The person who owns the key pays. With 20 people the most it can cost is $100. Set a monthly limit in the Claude Console as well.
+- There is no scheduler. Issues that are due are written when their reader opens the app.
+- The owner sees how much each person has used and the total, never what they asked.
+- Topics, goal, notes, feedback, chat messages and lesson titles are sent to Anthropic. Passwords and the key never reach the browser or the model.
 
 ## How an AI connects
 
